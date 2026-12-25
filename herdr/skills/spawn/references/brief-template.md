@@ -41,8 +41,12 @@ Before you define any rule, threshold, mapping or list of values, search for an 
 1. <The profile's `brief.implement`, with `{key}` filled in. Whatever it says, planning is a hard stop: present the plan as plain text and end your turn to wait for the owner's approval in this pane. Never present it as a multiple-choice dialog: an answer to a dialog can be lost.>
 2. Commits are `<type>: <KEY> <desc>`, small and logical, ending with the attribution lines your tool's instructions give, if any (Claude Code: the Co-Authored-By line).
 3. Done means: <the repo's full check and test commands> are clean; docs are updated (<the ones in scope>); the branch is rebased on `origin/<default branch>`.
-4. Push and open the MR/PR with <the profile's `brief.mr_create`> targeting `<default branch>`, titled `<type>: <KEY> <summary>`, describing what was built and its verification (each item Verified or Unverified), ending with the attribution line your tool's instructions give, if any (Claude Code: `🤖 Generated with [Claude Code](https://claude.com/claude-code)`). If that command announces the MR in chat, that announcement is expected; post nothing else to chat. Never merge it: the owner lands it with `/herdr:retire` after validating.
+4. <With the profile's `queue.enabled`:> **Join the review queue before you push:** `<helper> queue join --name <agent name><, plus --after <other agent> for each agent whose MR must land first>`. It prints whether it is your turn and a `next` line; follow it. When it isn't your turn, your MR opens as a draft with <the profile's `brief.mr_draft`>, or not at all if the project has no such command, and you set the report to `state: queued`.
+   Open the MR/PR with <the profile's `brief.mr_create`> targeting `<default branch>`, titled `<type>: <KEY> <summary>`, describing what was built and its verification (each item Verified or Unverified), ending with the attribution line your tool's instructions give, if any (Claude Code: `🤖 Generated with [Claude Code](https://claude.com/claude-code)`). If that command announces the MR in chat, that announcement is expected; post nothing else to chat. Never merge it: the owner lands it with `/herdr:retire` after validating.
 5. Wait for the MR pipeline and report the job results. If a job fails, fix the root cause.
+   <With the queue:> Then run `<helper> queue wait --name <agent name>` in the background (Claude Code: `run_in_background`; elsewhere in a sibling pane, and its event reaches you as a message), and end your turn. It costs nothing while it waits and exits only when you have something to do: its JSON names the event and what to do `next`. Follow that, then run it again, until it says your MR is merged or closed. Run it again too whenever you notice it stopped.
+   - **Never push while you wait for your turn.** Commit fixes and conflict resolutions locally; one push at your turn carries them all.
+   - **Resolve conflicts yourself**, keeping both sides' intent, and rerun the step 3 checks. Stop and ask when both sides changed the same shared concept differently, when you can't say what the other change was for, when the checks fail and the cause isn't your own merge mistake, or when the resolution would change what the owner approved. To stop: `git rebase --abort`, `<helper> queue hold --name <agent name> --reason "<the question>"`, and report `waiting-on-owner`. The next MR takes your turn; you get your place back when you run `queue wait` again.
 6. Every push runs the whole pipeline and costs compute, so push only what is ready to be checked: run the step 3 checks locally first, and don't push work in progress. When answering review, fix every open thread and push once for the round, not once per thread.
 
 ## Constraints
@@ -64,7 +68,7 @@ Use this format. The header lines must stay `key: value`; write "None" in an emp
     parent: <the parent agent that spawned you, or none>
     ticket: <KEY>
     branch: <branch>
-    state: in-progress | waiting-on-owner | mr-open | merged | abandoned
+    state: in-progress | waiting-on-owner | queued | mr-open | merged | abandoned
     safe_to_retire: yes | no
     mr: <MR URL, or none>
     pipeline: passed | failed | running | none
@@ -84,6 +88,8 @@ Use this format. The header lines must stay `key: value`; write "None" in an emp
 
     ## Follow-ups
     - <Each loose end worth a ticket: what it is, why it matters (the risk or cost), the evidence (file, test, log), and a size (S, M or L). Or None.>
+
+`queued` means your work is finished and its MR waits for its turn in the review queue; `mr-open` means it is open for review.
 
 Set `safe_to_retire: yes` only when nothing is left on your side: the MR is merged (or the owner told you to abandon the work), the worktree is clean, and you have no open questions. The owner lands the MR from their own session with `/herdr:retire`, which merges it, so you will usually end on `mr-open` and `no`. Never merge it yourself. When your MR is open with a passing pipeline and nothing is left on your side, say "ready to land" in the Summary; if they tell you it has merged, update the report to `merged` and `yes`.
 ```

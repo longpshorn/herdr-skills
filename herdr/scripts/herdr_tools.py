@@ -64,6 +64,18 @@
       matches a --forbid pattern). Times are counted from the first observation, saved in the child's record. Exits 0
       with no problems, 4 with problems. --watch checks every interval and exits 4 on the first problem, 0 once
       PARENT has no live child left.
+  herdr_tools.py queue join --name AGENT [--after AGENT ...] [--path WORKTREE]
+      Give AGENT's branch a place in its repo's MR queue (~/.cache/herdr/queues/), first come first served but after
+      each --after agent's MR. Prints whether it has the turn already, who is ahead, and what to do next.
+  herdr_tools.py queue wait --name AGENT [--interval-seconds 60]
+      Run in the background: watch the target branch and the MR without waking the agent, and exit with one JSON event
+      when it has something to do: turn, conflict (next in line or in review), pipeline-failed, review-comments,
+      merged, closed, held (by someone else), left, or error (exit 1). "next" says what. An agent that isn't Claude also gets it as a message.
+  herdr_tools.py queue ready --name AGENT | hold --name AGENT --reason TEXT | leave --name AGENT
+      Record that review was requested; give up the turn but keep the place until it waits again; leave the queue.
+  herdr_tools.py queue move AGENT (--first | --before AGENT)
+  herdr_tools.py queue list [--path REPO] [--json]
+      Reorder a queue; show every queue, or one repo's.
   herdr_tools.py report-path --name AGENT
       Create the status-report directory and print the file AGENT keeps its status report in.
   herdr_tools.py brief-path --name AGENT
@@ -111,10 +123,12 @@ Python 3.9 compatible (the macOS Command Line Tools python3). The skills run it 
 a Python 3.9+ as `python3`, `python` or `py -3`.
 """
 import argparse
+import contextlib
 import fnmatch
 import hashlib
 import json
 import os
+import random
 import re
 import shlex
 import shutil
@@ -123,6 +137,12 @@ import sys
 import tempfile
 import time
 from urllib.parse import quote
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 
 ATTENTION_ORDER = {"blocked": 0, "done": 1, "working": 2, "idle": 3, "unknown": 4}
 TRUST_PROMPT = re.compile(r"trust (the files in )?this folder|Do you trust", re.IGNORECASE)
@@ -474,11 +494,12 @@ WAITING_MERGE_STATUS = {"checking", "unchecked", "ci_still_running", "preparing"
 REPO_PROFILE = os.path.join(".claude", "herdr-profile.json")
 OVERLAY_DIR = os.path.expanduser("~/.config/herdr/profiles")
 PROFILE_KEYS = {"name", "match", "forge", "tracker", "worktree", "dev_server", "restart_on", "brief", "planning",
-                "mirrors", "spawn", "retire"}
+                "mirrors", "spawn", "retire", "queue"}
 # Who does a step: "helper" is this plugin's own flow (the default); "repo" is the repository's own process.
 STEP_OWNERS = ("helper", "repo")
 SPAWN_KEYS = {"command", "agent", "brief"}
 RETIRE_KEYS = {"land", "branch_cleanup"}
+QUEUE_KEYS = {"enabled", "review_slots"}
 MIRROR_BACKUPS = os.path.expanduser("~/.cache/herdr/mirror-backups")
 DEFAULT_RESTART_ON = [
     "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb", "**/package.json",
@@ -488,6 +509,8 @@ DEFAULT_RESTART_ON = [
     ".python-version",
 ]
 MR_CREATE = {"gitlab": "glab mr create", "github": "gh pr create"}
+MR_DRAFT = {"gitlab": "glab mr create --draft", "github": "gh pr create --draft"}
+MR_READY = {"gitlab": "glab mr update {iid} --ready", "github": "gh pr ready {iid}"}
 
 
 def forge_from_remote(url):
@@ -529,10 +552,11 @@ def resolve_profile(profile, remote_url):
         "restart_on": DEFAULT_RESTART_ON,
         "brief": {"implement": "Plan first and stop for the approval of the person running the session, then work "
                                "test-first.",
-                  "mr_create": MR_CREATE.get(forge), "notes": []},
+                  "mr_create": MR_CREATE.get(forge), "mr_draft": None, "mr_ready": None, "notes": []},
         # A repository with its own launcher or merge process hands those steps to it (see PROFILES.md).
         "spawn": {"command": None, "agent": None, "brief": True},
         "retire": {"land": "helper", "branch_cleanup": "helper"},
+        "queue": {"enabled": None, "review_slots": 1},
     }
     resolved = {"defaulted": [k for k in defaults if k not in profile]}
     for key, default in defaults.items():
@@ -541,7 +565,29 @@ def resolve_profile(profile, remote_url):
             value = dict(default, **value)
         resolved[key] = value
     check_process_fields(profile, resolved)
+    resolve_queue(profile, resolved)
     return resolved
+
+
+def resolve_queue(profile, resolved):
+    """Fill in the MR queue's fields. A project's own mr_create may assign reviewers and announce, so without its own
+    draft and ready commands it gets none, and its MR is opened at its turn."""
+    name, brief, queue = profile.get("name"), resolved["brief"], resolved["queue"]
+    if bool(brief["mr_draft"]) != bool(brief["mr_ready"]):
+        raise HerdrError("Profile %r: set brief.mr_draft and brief.mr_ready together, or neither." % name)
+    if not brief["mr_draft"] and not (profile.get("brief") or {}).get("mr_create"):
+        brief["mr_draft"], brief["mr_ready"] = MR_DRAFT.get(resolved["forge"]), MR_READY.get(resolved["forge"])
+    if not isinstance(queue, dict):
+        raise HerdrError("Profile %r: queue must be an object." % name)
+    unknown = set(queue) - QUEUE_KEYS
+    if unknown:
+        raise HerdrError("Profile %r has unknown queue keys: %s" % (name, ", ".join(sorted(unknown))))
+    if queue["enabled"] is None:
+        queue["enabled"] = resolved["spawn"]["brief"] and resolved["retire"]["land"] != "repo"
+    if not isinstance(queue["enabled"], bool):
+        raise HerdrError("Profile %r: queue.enabled must be true or false." % name)
+    if type(queue["review_slots"]) is not int or queue["review_slots"] < 1:
+        raise HerdrError("Profile %r: queue.review_slots must be a whole number, 1 or more." % name)
 
 
 def check_process_fields(profile, resolved):
@@ -786,7 +832,9 @@ def github_pr_to_mr(pr):
     needs_review = pr.get("reviewDecision") in ("REVIEW_REQUIRED", "CHANGES_REQUESTED")
     return {
         "approvals": {"approved": not needs_review, "required": 1 if needs_review else 0,
-                      "left": 1 if needs_review else 0, "by": []},
+                      "left": 1 if needs_review else 0, "by": [],
+                      "given": pr.get("reviewDecision") == "APPROVED"},
+        "author": {"username": (pr.get("author") or {}).get("login")},
         "iid": pr.get("number"), "web_url": pr.get("url"), "sha": sha,
         "state": {"OPEN": "opened", "MERGED": "merged", "CLOSED": "closed"}.get(pr.get("state"), pr.get("state")),
         "draft": pr.get("isDraft", False),
@@ -807,6 +855,19 @@ def gitlab_approval(approvals):
         "left": approvals.get("approvals_left", 0),
         "by": [a.get("user", {}).get("username") for a in approvals.get("approved_by") or []],
     }
+
+
+def approved_by_someone(mr):
+    """A person approved this MR, as opposed to it needing no approval."""
+    approvals = mr.get("approvals") or {}
+    return bool(approvals.get("approved") and (approvals.get("by") or approvals.get("given")))
+
+
+GITLAB_BOT = re.compile(r"^(project|group)_\d+_bot")  # GitLab's names for project and group access token users
+
+
+def feedback_item(kind, id, by, body):
+    return {"id": "%s:%s" % (kind, id), "by": by, "text": (body or "").strip()[:200]}
 
 
 MR_URL = re.compile(r"^https?://([^/\s]+)/(.+?)/-/merge_requests/(\d+)(?:[/?#]\S*)?$")
@@ -1128,8 +1189,14 @@ def project_profile(main_checkout):
     return resolved
 
 
+FORGE_TIMEOUT = 120
+
+
 def run_json(args, cwd):
-    proc = subprocess.run(args, capture_output=True, text=True, cwd=cwd)
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, cwd=cwd, timeout=FORGE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise HerdrError("%s timed out" % " ".join(args[:3]))
     if proc.returncode != 0:
         raise HerdrError("%s failed: %s" % (" ".join(args[:3]), (proc.stderr or proc.stdout).strip()))
     return json.loads(proc.stdout or "null")
@@ -1162,6 +1229,14 @@ class GitLabForge:
         mr["approvals"] = gitlab_approval(self.api("%s/%d/approvals" % (self.base, iid)))
         return mr, bool(mr.get("rebase_in_progress"))
 
+    def feedback(self, iid, author):
+        """Open comments from anyone but AUTHOR, newest first. A bot's plain comment (a coverage report) is left out; its
+        review thread is not."""
+        notes = self.api("%s/%d/notes?order_by=created_at&sort=desc&per_page=100" % (self.base, iid))
+        return [feedback_item("note", n["id"], n["author"]["username"], n.get("body")) for n in notes
+                if not n.get("system") and not n.get("resolved") and n["author"]["username"] != author
+                and (n.get("resolvable") or not GITLAB_BOT.match(n["author"]["username"]))]
+
     def rebase(self, iid):
         self.api("%s/%d/rebase" % (self.base, iid), "PUT")
 
@@ -1181,7 +1256,7 @@ class GitHubForge:
     URL) every call names it; without one gh resolves it from the main checkout."""
 
     FIELDS = ("number,state,url,headRefOid,isDraft,mergeable,mergeStateStatus,statusCheckRollup,reviewDecision,"
-              "mergeCommit,headRefName")
+              "mergeCommit,headRefName,author")
 
     def __init__(self, main_checkout, repo=None, sleep=time.sleep):
         self.main = main_checkout
@@ -1200,6 +1275,32 @@ class GitHubForge:
     def view(self, iid):
         return github_pr_to_mr(run_json(["gh", "pr", "view", str(iid), "--json", self.FIELDS] + self.repo_args,
                                         self.main)), False
+
+    def pages(self, path):
+        items, number = [], 1
+        while True:
+            page = run_json(["gh", "api", "repos/%s/%s?per_page=100&page=%d" % (self.api_repo(), path, number)],
+                            self.main) or []
+            items += page
+            if len(page) < 100:
+                return items
+            number += 1
+
+    def feedback(self, iid, author):
+        """Reviews and comments from anyone but AUTHOR. A bot counts only when it comments on a line of the diff."""
+        found = []
+        for kind, path in (("review", "pulls/%d/reviews"), ("comment", "pulls/%d/comments"),
+                           ("issue-comment", "issues/%d/comments")):
+            for item in self.pages(path % iid):
+                user = item.get("user") or {}
+                if user.get("login") == author or (user.get("type") == "Bot" and kind != "comment"):
+                    continue
+                if kind == "review" and (item.get("state") == "PENDING" or not (
+                        item.get("body") or item.get("state") == "CHANGES_REQUESTED")):
+                    continue
+                found.append(feedback_item(kind, item["id"], user.get("login"), item.get("body")
+                                           or "Changes requested"))
+        return found
 
     def rebase(self, iid):
         subprocess.run(["gh", "pr", "update-branch", str(iid), "--rebase"] + self.repo_args, capture_output=True,
@@ -1385,6 +1486,7 @@ def retire_close(target):
                          "workspace close` would kill:\n%s" % (plan.get("label"), plan["target"],
                                                                 "\n".join("- " + b for b in plan["blockers"])))
     herdr("workspace", "close", plan["target"], parse=False)
+    queue_finish(target, "retired")
     return {"agent": target, "closed": "workspace close " + plan["target"]}
 
 
@@ -1546,7 +1648,10 @@ def land(target, timeout_minutes=30, poll_seconds=20, mr=None):
                          "--mr <url or group/project!iid>." % info["branch"])
     ref = info["mr"]["ref"] and parse_mr_ref(info["mr"]["ref"])
     forge = forge_for_ref(ref, info["main_checkout"]) if ref else forge_for(project_profile(info["main_checkout"]))
-    return land_loop(forge, info["mr"]["iid"], timeout_minutes * 60, poll_seconds)
+    landed = land_loop(forge, info["mr"]["iid"], timeout_minutes * 60, poll_seconds)
+    if not ref:
+        queue_finish(target, "merged")
+    return landed
 
 
 REBASE_REQUEST = (
@@ -1594,17 +1699,26 @@ def watch(agents, max_hours=4.0, poll_seconds=120):
         lambda agent: read_report(agent)[1], max_hours * 3600, poll_seconds)
 
 
-def land_queue(agents, land_fn, ask_fn, max_seconds, poll_seconds=300, sleep=time.sleep, now=time.time):
+def land_queue(agents, land_fn, ask_fn, max_seconds, poll_seconds=300, sleep=time.sleep, now=time.time,
+               queue_state=lambda agent: None):
     """Land each agent's MR in the given order. A conflicting MR's agent is asked once to rebase and retried after the
-    others until the deadline; any other refusal fails that agent. One result per agent, in the given order."""
+    others until the deadline, and so is one in the MR queue that is waiting for its turn or its approval; any other
+    refusal fails that agent. One result per agent, in the given order."""
     results, pending, asked = {}, list(agents), set()
     deadline = now() + max_seconds
     while pending:
         for agent in list(pending):
+            queued = queue_state(agent)
+            if queued not in (None, REVIEW):
+                results[agent] = {"agent": agent, "result": "queued", "detail": "%s in the MR queue" % queued}
+                continue
             try:
                 landed = land_fn(agent)
             except HerdrError as error:
                 reason = str(error).splitlines()[-1]
+                if queued and "approval" in reason:
+                    results[agent] = {"agent": agent, "result": "queued", "detail": reason}
+                    continue
                 if "conflicts" not in reason:
                     results[agent] = {"agent": agent, "result": "failed", "detail": reason}
                     pending.remove(agent)
@@ -1622,7 +1736,7 @@ def land_queue(agents, land_fn, ask_fn, max_seconds, poll_seconds=300, sleep=tim
             pending.remove(agent)
         if not pending or now() >= deadline:
             break
-        print("waiting on %s to rebase" % ", ".join(pending), file=sys.stderr, flush=True)
+        print("waiting on %s" % ", ".join(pending), file=sys.stderr, flush=True)
         sleep(poll_seconds)
     return [results[agent] for agent in agents]
 
@@ -1635,7 +1749,7 @@ def land_several(agents, timeout_minutes=30, max_hours=3.0, poll_seconds=300):
     refuse_repo_land_all(agents)
     return land_queue(
         agents, lambda agent: land(agent, timeout_minutes),
-        ask_to_rebase, max_hours * 3600, poll_seconds)
+        ask_to_rebase, max_hours * 3600, poll_seconds, queue_state=queue_state)
 
 
 def update_main(path):
@@ -2066,6 +2180,7 @@ def close_child(record, event, agents=None):
     if argv:
         herdr(*argv, parse=False)
     update_record(record["child"], event, state="retired")
+    queue_finish(record["child"], "retired")
     return {"child": record["child"], "closed": " ".join(argv[:2]) + " " + argv[2] if argv else None}
 
 
@@ -2605,9 +2720,10 @@ def scan_transcript(record, agent, patterns):
 
 
 def health_check(parent, patterns, interval_minutes=HEALTH_INTERVAL_MINUTES, blocked_minutes=HEALTH_BLOCKED_MINUTES,
-                 now=None):
+                 now=None, repeat=True):
     """One check of PARENT's live children: each one's state, and every problem found, with its evidence. Each
-    child's observation and transcript cursor are saved to its record."""
+    child's observation and transcript cursor are saved to its record. Without REPEAT, a problem in the MR queue is
+    reported once: a hold can last days, and a parent's watch would otherwise end on it every time."""
     now = now or time.time()
     agents = agent_list()
     rows, problems = [], []
@@ -2618,6 +2734,12 @@ def health_check(parent, patterns, interval_minutes=HEALTH_INTERVAL_MINUTES, blo
         if agent is not None:
             record, _ = observe(record, agent, now)
             record, forbidden, forbid = scan_transcript(record, agent, patterns)
+            in_queue = queue_problems(child, agent, now)
+            told = [[p["kind"], p["since"]] for p in in_queue]
+            if repeat or told != record.get("queue_told"):
+                problems += in_queue
+            if not repeat:
+                record["queue_told"] = told
             write_record(record)
         report = read_report(child)[1]
         age = report_age_minutes(child, now)
@@ -2633,7 +2755,7 @@ def health_watch(parent, patterns, interval_minutes=HEALTH_INTERVAL_MINUTES, blo
                  sleep=time.sleep, now=time.time):
     """Check every interval until a check finds a problem, or PARENT has no live child left; return that check."""
     while True:
-        result = health_check(parent, patterns, interval_minutes, blocked_minutes, now())
+        result = health_check(parent, patterns, interval_minutes, blocked_minutes, now(), repeat=False)
         if result["problems"] or not result["children"]:
             return result
         sleep(interval_minutes * 60)
@@ -2647,6 +2769,640 @@ def note_observation(name, agent, now=None):
     record, changed = observe(record, agent, now or time.time())
     if changed:
         write_record(record)
+
+
+# ---- The MR queue ------------------------------------------------------------------------------------------------
+# Which of a repo's open MRs is reviewed next. One JSON file per repo and target branch under ~/.cache/herdr/queues/,
+# its entries in order. No process owns it: each agent's watcher (queue_wait) works out from it, and from the forge,
+# whether that agent is next. An agent's lease says until when it counts as looking after its MR.
+
+WAITING, TURN, REVIEW, HELD, DONE = "waiting", "turn", "review", "held", "done"
+QUEUE_BUSY_SECONDS = 2 * 3600  # the lease of an agent that was woken, or has just run a queue command
+QUEUE_KEEP_DONE_SECONDS = 30 * 24 * 3600
+QUEUE_INTERVAL_SECONDS = 60
+QUEUE_FORGE_POLLS = 5  # ask the forge every this many polls, and whenever the target branch moves
+QUEUE_LEASE_POLLS = 6  # a watcher renews its lease for this many polls, more than its longest back-off
+QUEUE_MAX_BACKOFF = 3
+QUEUE_MAX_ERRORS = 40  # failed polls in a row, about two hours at the longest back-off
+GIT_NETWORK_TIMEOUT = 60
+
+
+def queue_entry(agent, branch, worktree, opens, after=(), now=None):
+    """A new place in the queue. `opens` is when its MR is opened: "draft" (now, as a draft) or "at-turn"."""
+    now = now or time.time()
+    return {"agent": agent, "branch": branch, "worktree": worktree, "opens": opens, "after": list(after), "mr": None,
+            "url": None, "state": WAITING, "since": now, "lease_until": now + QUEUE_BUSY_SECONDS, "watcher": None,
+            "approved": False, "conflict": None, "reason": None, "reminded": False,
+            "seen": {"conflict": None, "pipeline": None, "feedback": []}}
+
+
+def set_queue_state(entry, state, now, reason=None):
+    entry.update(state=state, since=now, reason=reason)
+
+
+def queue_lapsed(entry, now, working):
+    """Nobody is looking after this MR: its lease ran out and its agent isn't working."""
+    return now > entry["lease_until"] and entry["agent"] not in working
+
+
+def unfinished_afters(entry, entries, running):
+    """The agents ENTRY must wait for: queued ones that aren't done, and running ones that haven't joined yet."""
+    states = {e["agent"]: e["state"] for e in entries}
+    return [a for a in entry["after"] if (states[a] != DONE if a in states else a in running)]
+
+
+def waiting_entries(entries, now, working):
+    """Waiting MRs with someone looking after them, in review order: ones already approved first."""
+    alive = [e for e in entries if e["state"] == WAITING and not queue_lapsed(e, now, working)]
+    return sorted(alive, key=lambda e: not e["approved"])
+
+
+def review_order(entries, now, working, running):
+    """The waiting MRs that could be reviewed now, in the order they would be."""
+    return [e for e in waiting_entries(entries, now, working) if not unfinished_afters(e, entries, running)]
+
+
+def holds_slot(entry, now, working):
+    """An MR in review keeps its slot even unwatched, since it can still merge; a turn is given away once it lapses."""
+    return entry["state"] == REVIEW or (entry["state"] == TURN and not queue_lapsed(entry, now, working))
+
+
+def claim_turn(entries, agent, slots, now, working, running):
+    """Give AGENT a turn if a review slot is free and it is next. Call it with the queue locked."""
+    free = slots - sum(holds_slot(e, now, working) for e in entries)
+    if free <= 0 or agent not in [e["agent"] for e in review_order(entries, now, working, running)[:free]]:
+        return False
+    for entry in entries:
+        if entry["state"] == TURN and queue_lapsed(entry, now, working):
+            set_queue_state(entry, WAITING, now)
+        if entry["agent"] == agent:
+            set_queue_state(entry, TURN, now)
+    return True
+
+
+def next_up(entries, now, working, running):
+    """The waiting MR whose turn comes next, once the ones holding a slot are done; None when nothing waits."""
+    holding = {e["agent"] for e in entries if holds_slot(e, now, working)}
+    return next((e for e in waiting_entries(entries, now, working)
+                 if set(unfinished_afters(e, entries, running)) <= holding), None)
+
+
+def refuse_after_cycle(entries, agent, after):
+    if agent in after:
+        raise HerdrError("%s can't wait for itself." % agent)
+    afters = {e["agent"]: e["after"] for e in entries}
+    afters[agent] = after
+
+    def walk(name, path):
+        for following in afters.get(name, []):
+            if following == agent:
+                raise HerdrError("These agents would wait for each other: %s." % " -> ".join(path + [agent]))
+            if following not in path:
+                walk(following, path + [following])
+
+    walk(agent, [agent])
+
+
+def find_entry(entries, agent):
+    return next((e for e in entries if e["agent"] == agent), None)
+
+
+def move_entry(entries, agent, before):
+    """Move AGENT's place to just before BEFORE's, or to the front when BEFORE is None."""
+    for name in [agent] + ([before] if before else []):
+        if find_entry(entries, name) is None:
+            raise HerdrError("%s is not in this queue." % name)
+    if before == agent:
+        return
+    entry = find_entry(entries, agent)
+    entries.remove(entry)
+    entries.insert(entries.index(find_entry(entries, before)) if before else 0, entry)
+
+
+def queue_folder():
+    return os.path.join(os.path.expanduser("~"), ".cache", "herdr", "queues")
+
+
+def queue_path(remote, target):
+    """The queue file of the repo at REMOTE for MRs into TARGET. SSH and HTTPS forms of one origin share a file, and
+    credentials in the URL never reach its name."""
+    address = re.sub(r"^[a-z+]+://", "", remote or "")
+    address = re.sub(r"^[^/@]*@", "", address).replace(":", "/", 1).rstrip("/")
+    address = re.sub(r"\.git$", "", address)
+    name = re.sub(r"[^a-z0-9._-]+", "-", re.split(r"[/\\]", address)[-1].lower()).strip("-.") or "repo"
+    digest = hashlib.sha256(("%s %s" % (address, target)).encode("utf-8")).hexdigest()[:8]
+    return os.path.join(queue_folder(), "%s-%s.json" % (name, digest))
+
+
+@contextlib.contextmanager
+def file_lock(path):
+    """Hold an exclusive lock on PATH, waiting for it. The OS drops it if the process dies."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a+b") as handle:
+        if fcntl:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if fcntl:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            else:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def load_queue(path):
+    if not os.path.exists(path):
+        return {"entries": []}
+    with open(path, encoding="utf-8") as handle:
+        try:
+            queue = json.load(handle)
+        except ValueError:
+            queue = None
+    if not isinstance(queue, dict) or not isinstance(queue.get("entries"), list):
+        raise HerdrError("The MR queue file %s can't be read. Fix it, or delete it and have each agent join again." % path)
+    return queue
+
+
+def read_queue(path):
+    with file_lock(path + ".lock"):
+        return load_queue(path)
+
+
+@contextlib.contextmanager
+def edit_queue(path):
+    """The queue at PATH, locked; what the block changes is saved, unless it raises. Never call the network in it."""
+    with file_lock(path + ".lock"):
+        queue = load_queue(path)
+        yield queue
+        with open(path + ".tmp", "w", encoding="utf-8") as handle:
+            json.dump(queue, handle, indent=2)
+        os.replace(path + ".tmp", path)
+
+
+def unattended_git_env(path):
+    """The environment for git to reach a remote with nobody there to answer a prompt."""
+    ssh = os.environ.get("GIT_SSH_COMMAND") or git(path, "config", "core.sshCommand")[1] or "ssh"
+    return dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND=ssh + " -o BatchMode=yes")
+
+
+def git_network(path, *args):
+    try:
+        proc = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=GIT_NETWORK_TIMEOUT,
+                              env=unattended_git_env(path))
+    except subprocess.TimeoutExpired:
+        raise HerdrError("git %s timed out" % args[0])
+    if proc.returncode != 0:
+        raise HerdrError("git %s failed: %s" % (args[0], proc.stderr.strip()))
+    return proc.stdout.strip()
+
+
+def remote_head(path, target):
+    """The commit TARGET is at on origin. git reports a missing branch as success with no output."""
+    out = git_network(path, "ls-remote", "origin", "refs/heads/" + target)
+    if not out:
+        raise HerdrError("origin has no branch %s" % target)
+    return out.split()[0]
+
+
+def fetch_branch(path, target):
+    """Fetch TARGET's commits without moving origin/TARGET: worktrees share that ref, and fetching at the same moment
+    fails for all but one with "cannot lock ref"."""
+    git_network(path, "fetch", "-q", "--refmap=", "origin", "refs/heads/" + target)
+
+
+def conflict_files(path, commit):
+    """The files that would conflict if HEAD at PATH met COMMIT, without touching the worktree; None when git can't
+    say (before 2.38). A rebase replays each commit, so it can still conflict where this finds nothing."""
+    proc = subprocess.run(["git", "-C", path, "merge-tree", "--write-tree", "--name-only", "--no-messages", commit,
+                           "HEAD"], capture_output=True, text=True)
+    if proc.returncode == 0:
+        return []
+    return proc.stdout.splitlines()[1:] or None if proc.returncode == 1 else None
+
+
+def remind_agent(agent):
+    """Tell an agent whose watcher died to start it again. Sent once per lapse, only to an idle agent."""
+    try:
+        deliver(agent, text="Your MR is in the review queue, but its watcher is no longer running, so other MRs are "
+                "passing it. Start it again in the background: %s" % queue_command("wait", agent),
+                topic="queue watcher", timeout_seconds=0)
+    except HerdrError as error:
+        print("could not remind %s: %s" % (agent, error), file=sys.stderr, flush=True)
+
+
+def queue_command(action, agent):
+    return 'sh "%s" queue %s --name %s' % (
+        os.path.join(PLUGIN_ROOT, "scripts", "herdr-tools").replace("\\", "/"), action, agent)
+
+
+class QueueWatcher:
+    """One agent's wait in the queue. Each tick looks at git, the forge and Herdr, then, with the queue locked, saves
+    what it saw and decides whether there is something for the agent to do. No agent runs while it waits."""
+
+    def __init__(self, agent, path, target, slots, forge, interval=QUEUE_INTERVAL_SECONDS, now=time.time):
+        self.agent, self.path, self.target, self.slots, self.forge = agent, path, target, slots, forge
+        self.interval, self.now = interval, now
+        self.id = "%d-%08x" % (os.getpid(), random.getrandbits(32))
+        self.main = self.checked = self.conflicts = None
+        self.forge_at = self.last_tick = self.resumed_at = None
+        self.pending_feedback = None
+        self.errors, self.last_error = {"git": 0, "forge": 0}, None
+
+    def start(self):
+        """Take over as the agent's watcher; waiting again ends a hold."""
+        with edit_queue(self.path) as queue:
+            entry = find_entry(queue["entries"], self.agent)
+            entry.update(watcher=self.id, lease_until=self.now() + QUEUE_LEASE_POLLS * self.interval, reminded=False)
+            if entry["state"] == HELD:
+                set_queue_state(entry, WAITING, self.now())
+
+    def run(self, sleep=time.sleep, jitter=lambda: random.uniform(0.9, 1.1)):
+        while True:
+            event = self.tick()
+            if event:
+                return event
+            sleep(self.interval * min(1 + max(self.errors.values()), QUEUE_MAX_BACKOFF) * jitter())
+
+    def tick(self):
+        now = self.now()
+        if self.last_tick is not None and now - self.last_tick > QUEUE_LEASE_POLLS * self.interval:
+            self.resumed_at = now  # the machine slept, so every other lease looks lapsed too
+        self.last_tick = now
+        entries = read_queue(self.path)["entries"]
+        entry = find_entry(entries, self.agent)
+        if entry is None or entry["state"] == DONE or entry["watcher"] != self.id:
+            return self.ended(entry)
+        statuses = self.agent_statuses()
+        working = self.unjudged(entries, statuses, now)
+        self.attempt("git", lambda: self.look_at_git(entry))
+        seen = self.attempt("forge", lambda: self.look_at_forge(entries, entry, working, now)) or {}
+        with edit_queue(self.path) as queue:
+            entry = find_entry(queue["entries"], self.agent)
+            if entry is None or entry["state"] == DONE or entry["watcher"] != self.id:
+                return self.ended(entry)
+            event = self.decide(queue["entries"], entry, seen, working, set(statuses or {}), now)
+            lapsed = [e["agent"] for e in queue["entries"] if e["state"] in (WAITING, TURN, REVIEW)
+                      and not e["reminded"] and queue_lapsed(e, now, working)
+                      and (statuses or {}).get(e["agent"]) in STOPPED]
+            for name in lapsed:
+                find_entry(queue["entries"], name)["reminded"] = True
+        for name in lapsed:
+            remind_agent(name)
+        return event
+
+    def ended(self, entry):
+        if entry is not None and entry["state"] == HELD:
+            return {"event": "held", "agent": self.agent, "detail": entry["reason"]}
+        if entry is not None and entry["state"] != DONE:
+            return {"event": "replaced", "agent": self.agent}
+        reason = entry["reason"] if entry else "left"
+        return {"event": reason if reason in ("merged", "closed") else "left", "agent": self.agent}
+
+    def agent_statuses(self):
+        """Pane state by agent name; None when Herdr can't be asked."""
+        try:
+            return {a.get("name"): a.get("agent_status") for a in agent_list()}
+        except HerdrError:
+            return None
+
+    def unjudged(self, entries, statuses, now):
+        """The agents whose lapsed lease doesn't count: ones at work, or everyone right after a sleep."""
+        if statuses is None or (self.resumed_at is not None and now - self.resumed_at < 2 * self.interval):
+            return {e["agent"] for e in entries}
+        return {name for name, status in statuses.items() if status == "working"}
+
+    def attempt(self, kind, look):
+        try:
+            result = look()
+            self.errors[kind] = 0
+            return result
+        except HerdrError as error:
+            self.errors[kind] += 1
+            self.last_error = str(error).splitlines()[-1] if str(error) else "unknown error"
+            if self.errors[kind] == 1:
+                print("%s, retrying: %s" % (kind, self.last_error), file=sys.stderr, flush=True)
+            return None
+
+    def look_at_git(self, entry):
+        main = remote_head(entry["worktree"], self.target)
+        if main != self.main:
+            fetch_branch(entry["worktree"], self.target)
+            self.main, self.forge_at = main, None
+        head = git(entry["worktree"], "rev-parse", "HEAD")[1]
+        if (main, head) != self.checked:
+            self.conflicts, self.checked = conflict_files(entry["worktree"], main), (main, head)
+
+    def look_at_forge(self, entries, entry, working, now):
+        """What the forge says of this agent's MR, and which MRs ahead have ended."""
+        if self.forge_at is not None and now - self.forge_at < QUEUE_FORGE_POLLS * self.interval \
+                and self.pending_feedback is None:
+            return {}
+        finished = {}
+        for other in entries:
+            if other is not entry and other["state"] != DONE and (
+                    other["state"] != WAITING or queue_lapsed(other, now, working)):
+                mr = self.mr_of(other)
+                if mr and mr["state"] in ("merged", "closed"):
+                    finished[other["agent"]] = mr["state"]
+        mr = self.mr_of(entry)
+        feedback = self.forge.feedback(mr["iid"], (mr.get("author") or {}).get("username")) if mr else []
+        self.forge_at = now
+        return {"mr": mr, "feedback": feedback, "finished": finished}
+
+    def mr_of(self, entry):
+        """ENTRY's MR as the forge has it now, or None before it is opened. One that ended before it was ever seen
+        counts only when it holds the branch's commit: a branch name can be used again."""
+        if entry["mr"] is None:
+            if entry["state"] == WAITING and entry["opens"] == "at-turn":
+                return None
+            found = self.forge.find(entry["branch"])
+            if not found or (found["state"] != "opened"
+                             and found["sha"] != git(entry["worktree"], "rev-parse", "refs/heads/" + entry["branch"])[1]):
+                return None
+            return self.forge.view(found["iid"])[0]
+        return self.forge.view(entry["mr"])[0]
+
+    def decide(self, entries, entry, seen, working, running, now):
+        """Save what was seen and return the event to wake the agent with, or None. Runs with the queue locked."""
+        for name, outcome in (seen.get("finished") or {}).items():
+            other = find_entry(entries, name)
+            if other is not None and other["state"] != DONE:
+                set_queue_state(other, DONE, now, outcome)
+        entry.update(conflict=self.conflicts, reminded=False,
+                     lease_until=now + QUEUE_LEASE_POLLS * self.interval)
+        mr, events, details = seen.get("mr"), [], {}
+        if mr:
+            entry.update(mr=mr["iid"], url=mr.get("web_url"), approved=approved_by_someone(mr))
+        marks = entry["seen"]
+        if mr and mr["state"] in ("merged", "closed"):
+            set_queue_state(entry, DONE, now, mr["state"])
+            events.append(mr["state"])
+        else:
+            if entry["state"] == TURN or claim_turn(entries, self.agent, self.slots, now, working, running):
+                events.append("turn")
+            conflict = list(self.checked) if self.conflicts else None
+            if conflict and ("turn" in events or entry["state"] == REVIEW
+                             or next_up(entries, now, working, running) is entry):
+                details["conflicts"] = self.conflicts
+                if conflict != marks["conflict"] and "turn" not in events:
+                    events.append("conflict")
+                marks["conflict"] = conflict
+            pipeline = (mr or {}).get("head_pipeline") or {}
+            if pipeline.get("status") == "failed":
+                failed = "%s %s" % (mr.get("sha"), pipeline.get("id"))
+                if failed != marks["pipeline"]:
+                    events.append("pipeline-failed")
+                    marks["pipeline"] = failed
+            if "feedback" in seen:
+                fresh = [f for f in seen["feedback"] if f["id"] not in marks["feedback"]]
+                ids = [f["id"] for f in fresh]
+                if fresh and (events or ids == self.pending_feedback):
+                    events.append("review-comments")
+                    details["feedback"] = fresh
+                    marks["feedback"] += ids
+                self.pending_feedback = ids or None  # a reviewer still writing gets until the next poll
+        if not events and max(self.errors.values()) >= QUEUE_MAX_ERRORS:
+            events.append("error")
+            details["detail"] = self.last_error
+        if not events:
+            return None
+        entry.update(watcher=None, lease_until=now + QUEUE_BUSY_SECONDS)
+        return dict({"event": events[0], "also": events[1:], "agent": self.agent, "mr": entry["mr"],
+                     "url": entry["url"], "state": entry["state"]}, **details)
+
+
+def queue_context(path):
+    """The queue that a checkout's MRs belong to, with what a new entry needs."""
+    main = repo_root(path)
+    default = git(main, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")[1] or "origin/main"
+    target = default.split("/", 1)[1]
+    profile = project_profile(main)
+    return {"main": main, "path": queue_path(profile["remote"], target), "target": target, "profile": profile,
+            "worktree": git(path, "rev-parse", "--show-toplevel")[1], "branch": git(path, "branch", "--show-current")[1]}
+
+
+def queue_files():
+    folder = queue_folder()
+    names = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+    return [os.path.join(folder, n) for n in names if n.endswith(".json")]
+
+
+def agent_entry(agent):
+    """(queue file, entry) of AGENT's place, an unfinished one before a finished one; (None, None) without any."""
+    found = [(path, entry) for path in queue_files() for entry in read_queue(path)["entries"]
+             if entry["agent"] == agent]
+    return min(found, key=lambda f: f[1]["state"] == DONE) if found else (None, None)
+
+
+def need_queue(agent):
+    path, entry = agent_entry(agent)
+    if entry is None or entry["state"] == DONE:
+        raise HerdrError("%s is in no MR queue; run `queue join --name %s` from its worktree first." % (agent, agent))
+    return path
+
+
+def queue_state(agent):
+    """AGENT's state in the queue while it is in one, else None."""
+    entry = agent_entry(agent)[1]
+    return entry["state"] if entry and entry["state"] != DONE else None
+
+
+def queue_finish(agent, outcome):
+    """Record that AGENT's MR is done with, when it is in a queue at all."""
+    path, entry = agent_entry(agent)
+    if entry is not None and entry["state"] != DONE:
+        change_entry(path, agent, DONE, outcome)
+
+
+def change_entry(path, agent, state, reason=None):
+    with edit_queue(path) as queue:
+        entry = find_entry(queue["entries"], agent)
+        set_queue_state(entry, state, time.time(), reason)
+        entry.update(watcher=None, lease_until=time.time() + QUEUE_BUSY_SECONDS)
+        return entry
+
+
+def queue_join(agent, after, path):
+    """Give AGENT a place in its repo's queue (keeping the one it has), and its turn when it is already next."""
+    context = queue_context(path)
+    profile, now = context["profile"], time.time()
+    if not profile["queue"]["enabled"]:
+        raise HerdrError("This project doesn't use the MR queue (queue.enabled is false): open the MR with its own "
+                         "command.")
+    if not context["branch"] or context["branch"] == context["target"]:
+        raise HerdrError("%s is on %s; join from the worktree whose branch the MR is for."
+                         % (context["worktree"], context["branch"] or "a detached HEAD"))
+    agents = agent_list()
+    running = {a.get("name") for a in agents}
+    working = {a.get("name") for a in agents if a.get("agent_status") == "working"}
+    with edit_queue(context["path"]) as queue:
+        entries = queue["entries"]
+        queue.update(repo=context["main"], target=context["target"], review_slots=profile["queue"]["review_slots"])
+        entries[:] = [e for e in entries if e["state"] != DONE
+                      or (e["agent"] != agent and now - e["since"] < QUEUE_KEEP_DONE_SECONDS)]
+        known = running | {e["agent"] for e in entries}
+        unknown = [a for a in after if a not in known]
+        after = [a for a in after if a in known]
+        refuse_after_cycle(entries, agent, after)
+        entry = find_entry(entries, agent)
+        if entry is None:
+            entry = queue_entry(agent, context["branch"], context["worktree"],
+                                "draft" if profile["brief"]["mr_draft"] else "at-turn", after, now)
+            entries.append(entry)
+        else:
+            entry.update(after=after or entry["after"], lease_until=now + QUEUE_BUSY_SECONDS, reminded=False)
+            if entry["state"] == HELD:
+                set_queue_state(entry, WAITING, now)
+        turn = entry["state"] in (TURN, REVIEW) or claim_turn(entries, agent, profile["queue"]["review_slots"], now,
+                                                              working, running)
+        ahead = [e["agent"] for e in entries[:entries.index(entry)] if e["state"] != DONE]
+    return {"agent": agent, "turn": turn, "state": entry["state"], "ahead": ahead, "after": entry["after"],
+            "unknown_after": unknown, "next": joined_step(entry, turn, profile["brief"], context["target"])}
+
+
+REBASE_STEP = ("Rebase on origin/{target} and resolve any conflict keeping both sides' intent. Check with `git range-diff` "
+               "that your own change survived, and run your brief's checks. If you can't resolve it with confidence, "
+               "run `git rebase --abort`, then `{hold} --reason \"<the question>\"`, and ask in your status report.")
+PUSH_STEP = "Push once (--force-with-lease after a rebase) and wait for a green pipeline."
+WAIT_STEP = "Then run `{wait}` in the background."
+
+
+def joined_step(entry, turn, brief, target):
+    if turn:
+        return next_step({"event": "turn", "also": [], "agent": entry["agent"], "mr": entry["mr"],
+                          "state": entry["state"]}, brief, target)
+    opening = ("Open the MR as a draft with `%s`, once, and get its pipeline green." % brief["mr_draft"]
+               if entry["opens"] == "draft" else
+               "Don't push or open the MR yet: this project's command requests review, so it runs at your turn.")
+    return "%s Set your status report to `state: queued`. %s" % (
+        opening, WAIT_STEP.format(wait=queue_command("wait", entry["agent"])))
+
+
+def next_step(event, brief, target):
+    """What the woken agent does now. Only an MR with the turn, or already in review, is pushed."""
+    agent, names = event["agent"], [event["event"]] + event.get("also", [])
+    if names[0] in ("merged", "closed", "left"):
+        return "Your MR is %s. Update your status report; there is nothing left to wait for." % (
+            names[0] if names[0] != "left" else "no longer in the queue")
+    if names[0] == "held":
+        return "Your MR was put on hold: %s. Keep `state: queued` in your status report, push nothing, and don't wait " \
+            "again until you are told to." % event["detail"]
+    if names[0] == "error":
+        return "The watcher kept failing (see detail). Fix what you can, or report it, then run `%s` again." \
+            % queue_command("wait", agent)
+    steps = []
+    if "turn" in names or "conflict" in names:
+        steps.append(REBASE_STEP)
+    if "pipeline-failed" in names:
+        steps.append("Your MR's pipeline failed: find and fix the root cause.")
+    if "review-comments" in names:
+        steps.append("Read every open review comment on your MR, fix or answer each one.")
+    if "turn" in names:
+        opened = brief["mr_ready"].replace("{iid}", str(event["mr"])) if event["mr"] and brief["mr_ready"] else None
+        if opened:
+            steps.append("%s Then run `%s` to request review." % (PUSH_STEP, opened))
+        elif event["mr"]:
+            steps.append(PUSH_STEP)
+        else:
+            steps.append("Push once, open the MR with `%s` and wait for a green pipeline." % brief["mr_create"])
+        steps.append("Run `{ready}` and set your status report to `state: mr-open`.")
+    elif event["state"] in (TURN, REVIEW):
+        steps.append(PUSH_STEP)
+    else:
+        steps.append("Don't push: it isn't your turn, and a push would only run the pipeline again.")
+    text = " ".join(steps + [WAIT_STEP])
+    for name, value in (("target", target), ("hold", queue_command("hold", agent)),
+                        ("wait", queue_command("wait", agent)), ("ready", queue_command("ready", agent))):
+        text = text.replace("{%s}" % name, value)
+    return text
+
+
+def queue_ready(agent):
+    path = need_queue(agent)
+    if queue_state(agent) not in (TURN, REVIEW):
+        raise HerdrError("It is not %s's turn (it is %s); `queue wait` says when it is." % (agent, queue_state(agent)))
+    return change_entry(path, agent, REVIEW)
+
+
+def queue_move(agent, before):
+    path = need_queue(agent)
+    with edit_queue(path) as queue:
+        move_entry(queue["entries"], agent, before)
+        return {"order": [e["agent"] for e in queue["entries"] if e["state"] != DONE]}
+
+
+def queue_wait(agent, interval=QUEUE_INTERVAL_SECONDS):
+    """Wait, spending no tokens, until AGENT has something to do about its MR. A Claude agent wakes when this exits;
+    any other kind is sent the event as a message."""
+    path = need_queue(agent)
+    context = queue_context(agent_entry(agent)[1]["worktree"])
+    profile = context["profile"]
+    watcher = QueueWatcher(agent, path, context["target"], profile["queue"]["review_slots"], forge_for(profile),
+                           interval)
+    kind = agent_info(agent).get("agent")
+    watcher.start()
+    event = watcher.run()
+    if event["event"] == "replaced":
+        return event
+    event["next"] = next_step(event, profile["brief"], context["target"])
+    if kind != "claude":
+        deliver(agent, text="MR queue: %s\n\n%s\n" % (event["next"], json.dumps(event, indent=2)), topic="mr queue",
+                timeout_seconds=0)
+    return event
+
+
+def list_queues(path=None):
+    """Every queue with an unfinished MR, or only the one PATH's repo uses."""
+    files = [queue_context(path)["path"]] if path else queue_files()
+    queues = []
+    for name in files:
+        queue = read_queue(name)
+        queue["entries"] = [e for e in queue["entries"] if e["state"] != DONE]
+        if queue["entries"]:
+            queues.append(queue)
+    return queues
+
+
+def format_queues(queues, working, now=None):
+    now, lines = now or time.time(), []
+    for queue in queues:
+        lines.append("%s -> %s (%d in review at a time)" % (queue.get("repo"), queue.get("target"),
+                                                            queue.get("review_slots", 1)))
+        for n, e in enumerate(queue["entries"], 1):
+            notes = ["%dh%02dm" % divmod(max(0, int(now - e["since"])) // 60, 60)]
+            notes += ["after %s" % ", ".join(e["after"])] if e["after"] else []
+            notes += ["approved"] if e["approved"] else []
+            notes += ["conflicts: %s" % ", ".join(e["conflict"])] if e["conflict"] else []
+            notes += ["unwatched"] if e["state"] != HELD and queue_lapsed(e, now, working) else []
+            notes += [e["reason"]] if e["reason"] else []
+            lines.append("  %d  %-24s %-8s %-6s %s" % (n, e["agent"], e["state"], "#%d" % e["mr"] if e["mr"] else "-",
+                                                      "; ".join(notes)))
+    return "\n".join(lines) or "No MRs are queued."
+
+
+def queue_problems(child, agent, now):
+    """What is wrong with a child's place in the queue: a hold waiting for an answer, or a watcher that died."""
+    entry = agent_entry(child)[1]
+    if entry is None or entry["state"] == DONE:
+        return []
+    if entry["state"] == HELD:
+        return [{"child": child, "kind": "held", "since": entry["since"],
+                 "evidence": "Gave up its turn in the MR queue: %s" % (entry["reason"] or "no reason given")}]
+    working = {child} if agent and agent.get("agent_status") == "working" else set()
+    if queue_lapsed(entry, now, working):
+        return [{"child": child, "kind": "unwatched", "since": entry["lease_until"],
+                 "evidence": "Its MR is %s in the queue, but its watcher stopped; it must run `queue wait` again."
+                             % entry["state"]}]
+    return []
 
 
 # ---- Skills for other coding agents ---------------------------------------------------------------------------------
@@ -3036,6 +3792,20 @@ def main(argv=None):
     he.add_argument("--interval-minutes", type=float, default=HEALTH_INTERVAL_MINUTES)
     he.add_argument("--blocked-minutes", type=float, default=HEALTH_BLOCKED_MINUTES)
     he.add_argument("--forbid", action="append", default=[], metavar="REGEX")
+    qu = sub.add_parser("queue").add_subparsers(dest="action", required=True)
+    actions = {name: qu.add_parser(name) for name in ("join", "wait", "ready", "hold", "leave", "move", "list")}
+    for name in ("join", "wait", "ready", "hold", "leave"):
+        actions[name].add_argument("--name", required=True)
+    actions["join"].add_argument("--after", action="append", default=[], metavar="AGENT")
+    actions["join"].add_argument("--path", default=None, help="the agent's worktree (default: the current folder)")
+    actions["wait"].add_argument("--interval-seconds", type=float, default=QUEUE_INTERVAL_SECONDS)
+    actions["hold"].add_argument("--reason", required=True)
+    actions["move"].add_argument("name", metavar="AGENT")
+    place = actions["move"].add_mutually_exclusive_group(required=True)
+    place.add_argument("--first", action="store_true")
+    place.add_argument("--before", metavar="AGENT")
+    actions["list"].add_argument("--path", default=None, help="only this repo's queue")
+    actions["list"].add_argument("--json", action="store_true")
     wt = sub.add_parser("wait")
     wt.add_argument("--name", required=True)
     wt.add_argument("--until", required=True, help="comma-separated states: idle, working, blocked, done")
@@ -3158,6 +3928,19 @@ def main(argv=None):
             result = (health_watch if args.watch else health_check)(args.parent, patterns, **limits)
             print(json.dumps(result, indent=2))
             return 4 if result["problems"] else 0
+        elif args.command == "queue" and args.action == "list":
+            queues = list_queues(args.path)
+            working = {a.get("name") for a in agent_list() if a.get("agent_status") == "working"}
+            print(json.dumps(queues, indent=2) if args.json else format_queues(queues, working))
+        elif args.command == "queue":
+            result = {"join": lambda: queue_join(args.name, args.after, args.path or os.getcwd()),
+                      "wait": lambda: queue_wait(args.name, args.interval_seconds),
+                      "ready": lambda: queue_ready(args.name),
+                      "hold": lambda: change_entry(need_queue(args.name), args.name, HELD, args.reason),
+                      "leave": lambda: change_entry(need_queue(args.name), args.name, DONE, "left"),
+                      "move": lambda: queue_move(args.name, args.before)}[args.action]()
+            print(json.dumps(result, indent=2))
+            return 1 if result.get("event") == "error" else 0
         elif args.command == "report-path":
             path = status_report_path(args.name)
             os.makedirs(os.path.dirname(path), exist_ok=True)

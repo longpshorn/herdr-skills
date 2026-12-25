@@ -43,6 +43,8 @@ The profile here is for GitLab and Jira. On GitHub, change the profile and keep 
   "dev_server": { "command": "npm run dev", "ready": "listening on" },
   "brief": {
     "mr_create": "gh pr create --fill",
+    "mr_draft": "gh pr create --fill --draft",
+    "mr_ready": "gh pr ready {iid}",
     "notes": ["Done means `npm run check` passes and the PR's \"Docs reviewed\" section lists every doc `npm run docs:impact` printed."]
   }
 }

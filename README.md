@@ -4,7 +4,7 @@
 
 Skills for running coding agents in [Herdr](https://herdr.dev), a terminal workspace manager for AI coding agents. The workflow is **one ticket, one worktree, one agent**: you hand a ticket to a new agent in its own git worktree, from a written brief. It plans, stops for your approval, builds test-first and opens an MR. When the MR is approved and green, `/herdr:retire` lands it, cleans up and captures the follow-ups. You stay in one orchestrating session and see every agent from it.
 
-This repository is a Claude Code plugin marketplace (`herdr-skills`) with one plugin, `herdr`, whose skills are `/herdr:setup`, `/herdr:status`, `/herdr:spawn`, `/herdr:ask`, `/herdr:peek`, `/herdr:run` and `/herdr:retire`. The same skills run in Codex, Gemini CLI, OpenCode and omp: see [Other coding agents](#other-coding-agents).
+This repository is a Claude Code plugin marketplace (`herdr-skills`) with one plugin, `herdr`, whose skills are `/herdr:setup`, `/herdr:status`, `/herdr:spawn`, `/herdr:ask`, `/herdr:peek`, `/herdr:run`, `/herdr:queue` and `/herdr:retire`. The same skills run in Codex, Gemini CLI, OpenCode and omp: see [Other coding agents](#other-coding-agents).
 
 ## Requirements
 
@@ -68,8 +68,8 @@ Codex and omp can also add this repository as a Claude Code-style marketplace (`
 1. **Spawn.** `/herdr:spawn PROJ-123` reads the ticket, creates a worktree and branch (with the project's own worktree command when it has one), writes a brief to `~/.cache/herdr/briefs/<agent>.md` (outside the worktree, so it survives the worktree's removal and a restart), opens a background workspace and starts a named agent with the brief.
 2. **Trust prompt.** A new worktree is a folder Claude Code hasn't seen, so the agent may stop at the folder-trust prompt. Answer it yourself in that workspace; the skills never answer it for you. The brief is then sent automatically.
 3. **Plan gate.** The agent reads the brief, plans, and stops, leading with the problem it understands it is solving. `/herdr:status` shows it as `blocked`; `/herdr:peek <agent>` shows the plan. Approve it, or change it, with `/herdr:ask <agent> "<your answer>"` or by typing in its pane.
-4. **Build.** The agent works test-first, commits, pushes, opens the MR and waits for the pipeline. It never merges.
-5. **Status report.** Every time the agent stops, it rewrites its status report in `~/.cache/herdr/status/<agent>.md`: state (`in-progress`, `waiting-on-owner`, `mr-open`, `merged`, `abandoned`), MR, pipeline, then the problem it is solving, summary, changes, open questions and follow-ups. It ends with "ready to land" when the MR is open with a passing pipeline and nothing is left on its side.
+4. **Build.** The agent works test-first, commits, joins the repo's [review queue](#the-review-queue), opens the MR and waits for the pipeline. It never merges.
+5. **Status report.** Every time the agent stops, it rewrites its status report in `~/.cache/herdr/status/<agent>.md`: state (`in-progress`, `waiting-on-owner`, `queued`, `mr-open`, `merged`, `abandoned`), MR, pipeline, then the problem it is solving, summary, changes, open questions and follow-ups. It ends with "ready to land" when the MR is open with a passing pipeline and nothing is left on its side.
 6. **Validate and approve.** Review the MR and try the change. If the project requires an approval, it must come from someone other than the MR's author: ask a teammate.
 7. **Retire.** `/herdr:retire <agent>` checks the report and the MR. After one confirmation it does the following:
    - squash-merges the MR pinned to its tested commit, rebasing and waiting for the pipeline first if the MR is behind;
@@ -82,7 +82,7 @@ Codex and omp can also add this repository as a Claude Code-style marketplace (`
 
 An agent's MR doesn't have to be in the repo it works in. When its worktree branch has no MR, retire uses the one its status report names, and `herdr_tools.py land --mr <url or group/project!iid>` lands any MR directly, with the same checks.
 
-To land several agents in a set order, run `herdr_tools.py land <agent> <agent>...`. It lands each in turn. An agent whose MR conflicts is asked once to rebase, the rest carry on, and it is retried at the end. It prints one line per agent. To land whichever is ready first, run `herdr_tools.py watch <agent>...` (the retire skill shows how). It lands the first agent whose report says "ready to land" and then exits. An agent whose MR conflicts is asked once to rebase, and an MR waiting for an approval keeps waiting.
+To land several agents in a set order, run `herdr_tools.py land <agent> <agent>...`. It lands each in turn. An agent whose MR conflicts is asked once to rebase, the rest carry on, and it is retried at the end. One still waiting in the review queue, for its turn or its approval, is waited for. It prints one line per agent. To land whichever is ready first, run `herdr_tools.py watch <agent>...` (the retire skill shows how). It lands the first agent whose report says "ready to land" and then exits. An agent whose MR conflicts is asked once to rebase, and an MR waiting for an approval keeps waiting.
 
 Retire checks that the worktree's HEAD landed. When `land` rebased the MR first, the merged commit differs from HEAD, so it compares the change itself (`git patch-id`) with the squash or merge commit the forge reports, and says how it matched.
 
@@ -96,7 +96,37 @@ Retire checks that the worktree's HEAD landed. When `land` rebased the MR first,
 | `/herdr:peek <agent>` | Read what an agent is doing or asking, without sending it anything |
 | `/herdr:ask <agent> <message>` | Answer a plan gate or question, or send an instruction, as a file plus a one-line pointer so long messages arrive whole (checked in the agent's transcript for Claude agents); optionally wait for the reply |
 | `/herdr:run <command>` | Run a dev server, test run or watcher in a sibling pane and read its output |
+| `/herdr:queue` | See which MR is in review and which is next, and reorder them |
 | `/herdr:retire <agent>` | Land a validated MR, clean up, close the ticket, update main, capture follow-ups |
+
+## The review queue
+
+When one agent's MR lands, every other open MR in that repo falls behind. If each then rebased and pushed, CI would run again for all of them, approvals could be reset, and reviewers would read diffs that change again. So agents on one repo take turns:
+
+1. **Join.** When its work is done, an agent runs `queue join`. With no one ahead it opens its MR as usual. Otherwise it opens a draft (or, when the project has no draft command, nothing yet) and its report says `queued`.
+2. **Wait.** It runs `queue wait` in the background and stops. This is a shell process that asks git once a minute and the forge every few minutes, so waiting uses no tokens. It exits, waking the agent, only for one of these:
+
+   | Event | When |
+   | - | - |
+   | `turn` | A review slot is free and this MR is next |
+   | `conflict` | The target branch moved and conflicts with this MR, and it is next in line or in review |
+   | `pipeline-failed` | The MR's pipeline failed |
+   | `review-comments` | Someone other than the MR's author left comments, and has paused |
+   | `merged` / `closed` | The MR is finished |
+   | `held` | You put it on hold |
+   | `error` | About two hours of failed checks in a row |
+
+3. **Take the turn.** The agent rebases, resolves conflicts, runs the checks, pushes once, waits for green, and only then requests review. Before its turn it commits fixes locally and pushes nothing.
+4. **Land.** You merge as before. The next agent's watcher sees it and takes the turn; nothing has to be told.
+
+An agent that can't resolve a conflict with confidence puts itself on hold and asks you, and the next MR goes ahead.
+
+- **Order.** First to join goes first, except that an agent joined with `--after <agent>` waits for that one, and an MR approved early moves up. `/herdr:queue` shows and changes the order. It is kept in `~/.cache/herdr/queues/`, per repo and target branch, on your machine: it covers herdr's agents, not other people's MRs.
+- **One review at a time** is the default. Slow reviews then add up, so a project can raise `queue.review_slots` in its profile, or turn the queue off with `queue.enabled`.
+- **Comments you write yourself** don't wake the agent when it opened the MR with your account: the forge can't tell you apart. Use `/herdr:ask`. A bot's comment counts only when it is on a line of the diff or opens a thread.
+- **A watcher can die**, for example when its session is restarted. Its MR then shows as `unwatched`, others pass it while it waits, and another agent's watcher reminds it once.
+- **Other coding agents** aren't woken by a background command, so their watcher runs in a sibling pane and sends them the event as a message.
+- **Old git** (before 2.38) can't predict conflicts, so an agent meets them at its turn.
 
 ## Parents and children
 
@@ -112,7 +142,7 @@ Each child has a record in `~/.cache/herdr/agents/<child>.json`: its parent, lab
 | `close-parent <parent> [--rehome]` | Close a parent. It refuses while children are live; `--rehome` moves them to an "Orphaned agents" workspace and prints a notice to pass on |
 | `adopt <agent> --parent <parent>` | Record an agent started before records existed |
 | `consolidate [--dry-run]` | Move children that sit in workspaces of their own back beside their parent |
-| `health --parent <parent> [--watch] [--forbid REGEX ...]` | Check each live child for problems: gone, blocked too long, stopped without rewriting its status report, a report state its pane contradicts, or a shell command matching a `--forbid` pattern |
+| `health --parent <parent> [--watch] [--forbid REGEX ...]` | Check each live child for problems: gone, blocked too long, stopped without rewriting its status report, a report state its pane contradicts, a held or unwatched place in the review queue, or a shell command matching a `--forbid` pattern |
 
 A parent watches its children by running `health --parent <parent> --watch` in the background. It checks every 10 minutes (`--interval-minutes`) and exits with JSON naming the child, the problem and its evidence on the first problem it finds, which wakes the parent. Herdr keeps no time for state changes, so each child's record saves when a check (or `wait`) first saw its current state; blocked time (`--blocked-minutes`, default 20) counts from then. `--forbid` reads only the part of a Claude child's transcript added since the last check. Exit codes: `health` 0 for no problems, 4 for problems; `wait` 0 on a match, 2 on timeout, 3 when the agent is gone; 1 is always a helper error.
 
