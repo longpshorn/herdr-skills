@@ -45,13 +45,14 @@
       its refusal is shown as it said it.
   herdr_tools.py send-prompt --name AGENT [--prompt TEXT | --prompt-file FILE] [--timeout-seconds 600]
       Finish a launch that stopped at the folder-trust prompt: wait until the person running the session answers it
-      and the agent is idle, then send the prompt launch saved (or the one given) and confirm the agent started working.
+      and the agent is idle or done, then send the prompt launch saved (or the one given) and confirm the agent
+      started working. Exits 1 when the prompt was not sent.
   herdr_tools.py deliver --name AGENT (--text TEXT | --file FILE) --topic TOPIC [--from SENDER] [--timeout-seconds 300]
       Send a message as a file plus one pointer line: write it to ~/.cache/herdr/messages/AGENT/ (a pane id becomes a
       file-safe folder name, _pane-...), send "Message from SENDER: read PATH (sha256 ...) and act on it.", then check
       the agent's transcript (Claude agents) that the line arrived intact, the file was read and is unchanged. A
-      pointer that never arrived is resent once, only to an idle agent. Prints JSON; "verified" is yes, no or
-      unverified (other agent kinds). Exits 1 when it is no.
+      pointer that never arrived is resent once, only to an idle or done agent. Prints JSON; "verified" is yes,
+      no or unverified (other agent kinds). Exits 1 when it is no.
   herdr_tools.py wait --name AGENT --until STATES [--timeout-seconds 600]
       Wait until the agent reaches one of the comma-separated STATES. A blank, missing or unknown status means keep
       waiting. Exits 0 on a match, 2 on timeout, 3 when the agent is gone. A recorded child's state changes go to its
@@ -145,6 +146,8 @@ except ImportError:  # Windows
     import msvcrt
 
 ATTENTION_ORDER = {"blocked": 0, "done": 1, "working": 2, "idle": 3, "unknown": 4}
+# An agent whose turn is over; herdr says done, not idle, until someone looks at it.
+STOPPED = ("idle", "done")
 TRUST_PROMPT = re.compile(r"trust (the files in )?this folder|Do you trust", re.IGNORECASE)
 
 
@@ -465,7 +468,7 @@ def retire_checks(agent_status, porcelain, mr_state, head_landed, report, worktr
         local.append(check("approved", True, "no open MR to approve"))
     else:
         local.append(check("approved", approval["approved"], approval_detail(approval)))
-    agent = [check("agent", agent_status in ("idle", "done"), "agent is %s" % agent_status)]
+    agent = [check("agent", agent_status in STOPPED, "agent is %s" % agent_status)]
     if report is None and not report_expected:
         return agent + local + [
             check("report", True, "no status report expected: the agent got no brief (spawn.brief: false)"),
@@ -1871,7 +1874,8 @@ def pending_prompt_path(agent, home=None):
 
 def send_prompt(name, prompt=None, timeout_seconds=600, poll_seconds=3, sleep=time.sleep):
     """Finish a launch that stopped at the folder-trust prompt: wait (bounded) until the prompt is answered and the
-    agent is idle, then send the prompt (by default the one launch saved) and confirm the agent started working."""
+    agent is idle or done, then send the prompt (by default the one launch saved) and confirm the agent started
+    working. A working or blocked agent is waited for: a prompt sent to a blocked one would answer its question."""
     saved = pending_prompt_path(name)
     if prompt is None:
         if not os.path.exists(saved):
@@ -1882,14 +1886,14 @@ def send_prompt(name, prompt=None, timeout_seconds=600, poll_seconds=3, sleep=ti
     for attempt in range(polls + 1):
         screen = herdr("agent", "read", name, "--source", "visible", "--lines", "60", parse=False)
         status = agent_status(name)
-        if not has_trust_prompt(screen) and status == "idle":
+        if not has_trust_prompt(screen) and status in STOPPED:
             break
         if attempt == polls:
             raise HerdrError(
-                "Waited %gs for %s to clear the folder-trust prompt and go idle (status: %s, trust prompt %s); the "
-                "prompt was not sent%s." % (timeout_seconds, name, status,
-                                             "showing" if has_trust_prompt(screen) else "gone",
-                                             ", it is still saved at " + saved if os.path.exists(saved) else ""))
+                "Waited %gs for %s to clear the folder-trust prompt and be idle or done (status: %s, trust prompt %s); "
+                "the prompt was not sent%s." % (timeout_seconds, name, status,
+                                                 "showing" if has_trust_prompt(screen) else "gone",
+                                                 ", it is still saved at " + saved if os.path.exists(saved) else ""))
         sleep(poll_seconds)
     status = prompt_and_confirm(name, prompt, sleep)
     if os.path.exists(saved):
@@ -2526,7 +2530,7 @@ def deliver(name, text=None, file=None, topic="message", sender=None, now=None, 
             resend_after_seconds=30, sleep=time.sleep):
     """Write the message to a file, send the agent one pointer line naming it, and verify (Claude agents) that the line
     arrived intact, that the file was read, and that it is unchanged. A pointer that never arrived is resent once, and
-    only to an idle agent: a working agent queues it, and a second copy would make it act twice."""
+    only to a stopped agent: a working agent queues it, and a second copy would make it act twice."""
     import datetime
     if (text is None) == (file is None):
         raise HerdrError("deliver needs exactly one of --text or --file.")
@@ -2556,7 +2560,7 @@ def deliver(name, text=None, file=None, topic="message", sender=None, now=None, 
         if waited >= timeout_seconds:
             break
         status = agent_info(name).get("agent_status")
-        if not state["delivered"] and result["attempts"] == 1 and waited >= resend_after_seconds and status == "idle":
+        if not state["delivered"] and result["attempts"] == 1 and waited >= resend_after_seconds and status in STOPPED:
             herdr("agent", "prompt", name, pointer)
             result["attempts"] = 2
         sleep(poll_seconds)
@@ -2666,9 +2670,6 @@ def shell_commands(entries):
 
 def forbidden_commands(entries, patterns):
     return [c for c in shell_commands(entries) if any(p.search(c) for p in patterns)]
-
-
-STOPPED = ("idle", "done")
 
 
 def child_problems(record, agent, report, report_age, forbidden, now, interval_minutes, blocked_minutes):

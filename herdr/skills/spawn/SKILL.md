@@ -30,7 +30,7 @@ Pass `--branch` only when the launcher's command uses `{branch}`. It runs the la
 
 - A refusal is printed as the launcher said it, for example a ticket that is already claimed or a workspace that is already open. Show it to the user and stop. Never work around it with `launch`, `git worktree add` or `herdr agent start`.
 - `trust_prompt: true`: the agent is at its folder-trust prompt. Tell the user which workspace to open, and never answer it for them.
-- `brief: true` (the profile's `spawn.brief`): write the brief as in step 3, then send it with `herdr_tools.py send-prompt --name <agent> --prompt "Read the brief at <brief path> …"` once the agent is idle.
+- `brief: true` (the profile's `spawn.brief`): write the brief as in step 3, then send it with `herdr_tools.py send-prompt --name <agent> --prompt "Read the brief at <brief path> …"`, which waits until the agent is idle or done.
 - `brief: false`: send nothing. The launcher gave the agent its task.
 
 Then report as in step 5: the workspace, the agent and the launcher's output. The names and branch come from the launcher, not from step 1.
@@ -61,8 +61,8 @@ herdr_tools.py launch --path "<worktree>" --name <child> --parent <parent> --key
 
 Fill the brief's `parent:` line with the parent's name (else `none`), and say in the brief that the parent answers the child's gates. Once its children are launched, the parent watches them: run `herdr_tools.py health --parent <parent> --watch` in the background (as for `send-prompt` below). It exits with JSON on the first problem (a child gone, blocked too long, stopped without rewriting its report, contradicting its report, holding its place in the review queue with a question, no longer watching its queued MR, or running a command matching `--forbid REGEX`); deal with it, then start it again. It exits 0 once no live child is left. In the shared layout a parent itself is started with `herdr_tools.py open-parent --name <parent> --label "<label>" --cwd "<dir>" --shared-label "<shared workspace>" --prompt "..."`, which opens it as a tab in that workspace (created when missing).
 
-- `trust_prompt: true` — the agent is at its folder-trust prompt, and launch saved the prompt instead of sending it. Never answer the trust prompt for the user. Tell them which workspace to open, then run `herdr_tools.py send-prompt --name <agent>` in the background (Claude Code: `run_in_background`; elsewhere a background shell job, or a sibling pane with `/herdr:run`, whose output you read when it ends): it waits up to 10 minutes for them to answer, sends the saved prompt and confirms the agent is working. If it times out, re-run it once they have answered.
-- `status: working` (or `idle` with `prompted: true`, a prompt it already finished) — done. `status: blocked` soon after is usually the agent's own question; `/herdr:peek` it.
+- `trust_prompt: true` — the agent is at its folder-trust prompt, and launch saved the prompt instead of sending it. Never answer the trust prompt for the user. Tell them which workspace to open, then run `herdr_tools.py send-prompt --name <agent>` in the background (Claude Code: `run_in_background`; elsewhere a background shell job, or a sibling pane with `/herdr:run`, whose output you read when it ends): it waits up to 10 minutes for them to answer, sends the saved prompt and confirms the agent is working. It exits 1 when the prompt was not sent, so don't pipe its output: a pipe hides the exit code. If it times out, re-run it once they have answered.
+- `status: working` (or `idle` or `done` with `prompted: true`, a prompt it already finished) — done. `status: blocked` soon after is usually the agent's own question; `/herdr:peek` it.
 
 ## 5. Report
 
