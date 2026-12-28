@@ -495,6 +495,23 @@ class SendPrompt(AgentHerdrTest):
             self.send(timeout_seconds=10)
         self.assertEqual(fake.called("agent", "prompt"), [])
 
+    def test_sends_to_an_agent_that_finished_its_turn_unseen(self):
+        # herdr reports a background agent that stopped, and was not looked at since, as done rather than idle.
+        fake = self.use(FakeAgentHerdr(statuses=["done", "working"]))
+        result = self.send(prompt="Read the brief", timeout_seconds=9)
+        self.assertEqual(fake.called("agent", "prompt"), [("agent", "prompt", "ticket2", "Read the brief")])
+        self.assertEqual((result["status"], result["prompted"]), ("working", True))
+
+    def test_never_sends_to_a_working_or_blocked_agent(self):
+        path = self.save("Read the brief")
+        for status in ("working", "blocked"):
+            with self.subTest(status=status):
+                fake = self.use(FakeAgentHerdr(statuses=[status]))
+                with self.assertRaisesRegex(ht.HerdrError, r"idle or done \(status: %s.*not sent.*saved" % status):
+                    self.send(timeout_seconds=9)
+                self.assertEqual(fake.called("agent", "prompt"), [])
+                self.assertTrue(os.path.exists(path))
+
     def test_without_a_saved_or_given_prompt_it_says_so(self):
         self.use(FakeAgentHerdr())
         with self.assertRaisesRegex(ht.HerdrError, "No saved prompt for ticket2"):
@@ -3367,6 +3384,16 @@ class CliTest(LayoutTest):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = ht.main(list(argv))
         return code, out.getvalue(), err.getvalue()
+
+
+class SendPromptCli(CliTest):
+    def test_a_prompt_that_was_not_sent_exits_non_zero(self):
+        fake = FakeAgentHerdr(statuses=["blocked"])
+        ht.herdr = fake
+        code, out, err = self.run_main("send-prompt", "--name", "ticket2", "--prompt", "hi", "--timeout-seconds", "0")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("not sent", err)
+        self.assertEqual(fake.called("agent", "prompt"), [])
 
 
 class LayoutCli(CliTest):
