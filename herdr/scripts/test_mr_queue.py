@@ -263,6 +263,12 @@ class BoundedCalls(base.HomeTest):
             with self.assertRaisesRegex(ht.HerdrError, "git .*timed out"):
                 ht.remote_head(".", "main")
 
+    def test_a_forge_reply_cut_off_by_a_dropped_connection_is_an_error(self):
+        with stand_in("print('[{\"iid\": 1,')"):
+            for forge in (ht.GitLabForge("."), ht.GitHubForge(".")):
+                with self.assertRaisesRegex(ht.HerdrError, "not JSON"):
+                    forge.find("feat/a")
+
     def test_a_lock_that_is_never_released_is_an_error(self):
         path = ht.queue_path("x/app", "main")
         with ht.edit_queue(path), mock.patch.object(ht, "LOCK_TIMEOUT", 0.2):
@@ -371,7 +377,7 @@ class WatcherTest(base.HomeTest):
             patcher = mock.patch.object(ht, name, fake)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.watchers = {}
+        self.watchers, self.asleep = {}, 0
 
     def fake_remote_head(self, path, target):
         if isinstance(self.main, Exception):
@@ -389,7 +395,7 @@ class WatcherTest(base.HomeTest):
 
     def watcher(self, agent, slots=1):
         self.watchers[agent] = ht.QueueWatcher(agent, self.path, "main", slots, self.forge, self.INTERVAL,
-                                               now=lambda: self.clock)
+                                               now=lambda: self.clock, awake=lambda: self.clock - self.asleep)
         self.watchers[agent].start()
         return self.watchers[agent]
 
@@ -586,20 +592,95 @@ class Watcher(WatcherTest):
         self.watcher("b")
         self.assertEqual((self.entry("b")["state"], self.entry("b")["reason"]), ("waiting", None))
 
+    def failing_for(self, agent, seconds):
+        """Poll for SECONDS and return the event that ended it, if any."""
+        end = self.clock + seconds
+        while self.clock + self.INTERVAL <= end:
+            event = self.tick(agent)
+            if event:
+                return event
+
     def test_errors_are_ridden_out_and_only_a_long_run_of_them_wakes_the_agent(self):
         self.two()
         self.main = ht.HerdrError("Could not resolve host")
-        for _ in range(ht.QUEUE_MAX_ERRORS - 1):
-            self.assertIsNone(self.tick("b"))
+        self.assertIsNone(self.failing_for("b", ht.QUEUE_GIVE_UP_SECONDS))
         self.assertGreater(self.entry("b")["lease_until"], self.clock)
         event = self.tick("b")
         self.assertEqual(event["event"], "error")
         self.assertIn("resolve host", event["detail"])
 
+    def test_one_good_poll_starts_the_count_again(self):
+        self.two()
+        for _ in range(2):
+            self.main = ht.HerdrError("offline")
+            self.assertIsNone(self.failing_for("b", ht.QUEUE_GIVE_UP_SECONDS))
+            self.main = "m1"
+            self.assertIsNone(self.tick("b"))
+
+    def test_slow_failures_end_the_wait_as_soon_as_quick_ones(self):
+        self.two()
+        began = self.clock
+
+        def hang(path, target):
+            self.clock += ht.GIT_NETWORK_TIMEOUT
+            raise ht.HerdrError("git ls-remote timed out")
+
+        with mock.patch.object(ht, "remote_head", hang):
+            event = self.watchers["b"].run(sleep=lambda s: setattr(self, "clock", self.clock + s))
+        self.assertEqual(event["event"], "error")
+        self.assertLess(self.clock - began, ht.QUEUE_GIVE_UP_SECONDS + 10 * self.INTERVAL)
+
+    def test_a_night_asleep_is_not_a_long_run_of_errors(self):
+        self.two()
+        self.main = ht.HerdrError("offline")
+        self.tick("b")
+        self.asleep += 8 * HOUR
+        self.assertIsNone(self.tick("b", advance=8 * HOUR + self.INTERVAL))
+
+    def test_a_watcher_that_gave_up_shows_as_unwatched_at_once(self):
+        self.two()
+        self.main = ht.HerdrError("offline")
+        self.assertEqual(self.failing_for("b", 2 * ht.QUEUE_GIVE_UP_SECONDS)["event"], "error")
+        queue = dict(ht.read_queue(self.path), repo="r", target="main")
+        self.assertRegex(ht.format_queues([queue], set(), self.clock + 1), r"b +waiting .*unwatched")
+
     def test_a_forge_that_keeps_failing_is_noticed_although_git_works(self):
         self.two()
         self.forge.error = "401 Unauthorized"
-        self.assertIn("401", self.ticks("b", ht.QUEUE_MAX_ERRORS + 1)["detail"])
+        self.assertIn("401", self.failing_for("b", 2 * ht.QUEUE_GIVE_UP_SECONDS)["detail"])
+
+    def wait_on_a_forge_cli(self, code):
+        self.queue(entry("b", "review", mr=1))
+        self.forge = ht.GitLabForge(".")
+        watcher = self.watcher("b")
+        with stand_in(code), mock.patch.object(ht, "FORGE_TIMEOUT", 0.2), \
+                mock.patch.object(ht, "QUEUE_GIVE_UP_SECONDS", 5 * self.INTERVAL):
+            return watcher.run(sleep=lambda s: setattr(self, "clock", self.clock + s))
+
+    def test_a_forge_cli_that_hangs_every_time_ends_the_wait(self):
+        event = self.wait_on_a_forge_cli(HANG)
+        self.assertEqual((event["event"], "timed out" in event["detail"]), ("error", True))
+
+    def test_a_forge_cli_that_drops_every_time_ends_the_wait(self):
+        event = self.wait_on_a_forge_cli("print('{\"iid\": 1,')")
+        self.assertEqual((event["event"], "not JSON" in event["detail"]), ("error", True))
+
+    def test_a_dropped_forge_connection_is_retried_until_it_answers(self):
+        self.two()
+        self.forge.error = "connection reset by peer"
+
+        def sleep(seconds):
+            self.clock += seconds
+            if self.watchers["b"].errors["forge"] == 3:
+                self.forge.error = None
+                self.forge.of("a")["state"] = "merged"
+
+        self.assertEqual(self.watchers["b"].run(sleep=sleep)["event"], "turn")
+
+    def test_a_healthy_wait_has_no_time_limit(self):
+        self.two()
+        for _ in range(3 * ht.QUEUE_GIVE_UP_SECONDS // self.INTERVAL):
+            self.assertIsNone(self.tick("b"))
 
     def test_the_forge_is_asked_less_often_than_git(self):
         self.forge = QueueForge(a={})
@@ -870,8 +951,18 @@ class QueueCli(base.CliTest):
     def test_a_replaced_watcher_messages_no_one(self):
         self.assertEqual(self.wait({"event": "replaced", "agent": "b"}, kind="codex")[2], [])
 
-    def test_a_long_run_of_errors_exits_1(self):
-        self.assertEqual(self.wait(dict(self.EVENT, event="error", detail="401"))[0], 1)
+    def test_a_long_run_of_errors_exits_1_and_says_to_wait_again(self):
+        code, event, _ = self.wait(dict(self.EVENT, event="error", detail="401"))
+        self.assertEqual(code, 1)
+        self.assertRegex(event["next"], r"stopped.*queue wait --name b` again")
+
+    def test_a_queue_that_stays_locked_exits_1_and_says_to_wait_again(self):
+        self.join("a")
+        with mock.patch.object(ht.QueueWatcher, "run", side_effect=ht.HerdrError("Another process has held the lock")), \
+                mock.patch.object(ht, "forge_for", lambda profile: None):
+            code, out, err = self.run_main("queue", "wait", "--name", "a")
+        self.assertEqual((code, out), (1, ""))
+        self.assertRegex(err, r"(?s)held the lock.*stopped.*queue wait --name a` again")
 
     def test_only_an_mr_with_the_turn_or_in_review_is_told_to_push(self):
         for event in ("conflict", "pipeline-failed", "review-comments"):

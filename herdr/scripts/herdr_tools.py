@@ -1219,7 +1219,10 @@ def run_json(args, cwd):
     proc = run_bounded(" ".join(args[:3]), args, FORGE_TIMEOUT, cwd=cwd)
     if proc.returncode != 0:
         raise HerdrError("%s failed: %s" % (" ".join(args[:3]), (proc.stderr or proc.stdout).strip()))
-    return json.loads(proc.stdout or "null")
+    try:
+        return json.loads(proc.stdout or "null")
+    except ValueError:
+        raise HerdrError("%s output was not JSON (%d characters)" % (" ".join(args[:3]), len(proc.stdout)))
 
 
 class GitLabForge:
@@ -2801,7 +2804,7 @@ QUEUE_INTERVAL_SECONDS = 60
 QUEUE_FORGE_POLLS = 5  # ask the forge every this many polls, and whenever the target branch moves
 QUEUE_LEASE_POLLS = 6  # a watcher renews its lease for this many polls, more than its longest back-off
 QUEUE_MAX_BACKOFF = 3
-QUEUE_MAX_ERRORS = 40  # failed polls in a row, about two hours at the longest back-off
+QUEUE_GIVE_UP_SECONDS = 2 * 3600  # of unbroken failure, not counting time the machine slept
 GIT_NETWORK_TIMEOUT = 60
 LOCK_TIMEOUT = 60
 
@@ -3029,14 +3032,16 @@ class QueueWatcher:
     """One agent's wait in the queue. Each tick looks at git, the forge and Herdr, then, with the queue locked, saves
     what it saw and decides whether there is something for the agent to do. No agent runs while it waits."""
 
-    def __init__(self, agent, path, target, slots, forge, interval=QUEUE_INTERVAL_SECONDS, now=time.time):
+    def __init__(self, agent, path, target, slots, forge, interval=QUEUE_INTERVAL_SECONDS, now=time.time,
+                 awake=time.monotonic):
         self.agent, self.path, self.target, self.slots, self.forge = agent, path, target, slots, forge
-        self.interval, self.now = interval, now
+        self.interval, self.now, self.awake = interval, now, awake
         self.id = "%d-%08x" % (os.getpid(), random.getrandbits(32))
         self.main = self.checked = self.conflicts = None
         self.forge_at = self.last_tick = self.resumed_at = None
         self.pending_feedback = None
         self.errors, self.last_error = {"git": 0, "forge": 0}, None
+        self.failing_since = {}
 
     def start(self):
         """Take over as the agent's watcher; waiting again ends a hold."""
@@ -3105,9 +3110,11 @@ class QueueWatcher:
         try:
             result = look()
             self.errors[kind] = 0
+            self.failing_since.pop(kind, None)
             return result
         except HerdrError as error:
             self.errors[kind] += 1
+            self.failing_since.setdefault(kind, self.awake())
             self.last_error = str(error).splitlines()[-1] if str(error) else "unknown error"
             if self.errors[kind] == 1:
                 print("%s, retrying: %s" % (kind, self.last_error), file=sys.stderr, flush=True)
@@ -3191,12 +3198,14 @@ class QueueWatcher:
                     details["feedback"] = fresh
                     marks["feedback"] += ids
                 self.pending_feedback = ids or None  # a reviewer still writing gets until the next poll
-        if not events and max(self.errors.values()) >= QUEUE_MAX_ERRORS:
+        gave_up = not events and any(self.awake() - since >= QUEUE_GIVE_UP_SECONDS
+                                     for since in self.failing_since.values())
+        if gave_up:
             events.append("error")
             details["detail"] = self.last_error
         if not events:
             return None
-        entry.update(watcher=None, lease_until=now + QUEUE_BUSY_SECONDS)
+        entry.update(watcher=None, lease_until=now + (0 if gave_up else QUEUE_BUSY_SECONDS))
         return dict({"event": events[0], "also": events[1:], "agent": self.agent, "mr": entry["mr"],
                      "url": entry["url"], "state": entry["state"]}, **details)
 
@@ -3308,6 +3317,11 @@ def joined_step(entry, turn, brief, target):
         opening, WAIT_STEP.format(wait=queue_command("wait", entry["agent"])))
 
 
+def watcher_stopped(agent):
+    return "The watcher has stopped, so your MR is unwatched until you run `%s` again in the background." \
+        % queue_command("wait", agent)
+
+
 def next_step(event, brief, target):
     """What the woken agent does now. Only an MR with the turn, or already in review, is pushed."""
     agent, names = event["agent"], [event["event"]] + event.get("also", [])
@@ -3318,8 +3332,7 @@ def next_step(event, brief, target):
         return "Your MR was put on hold: %s. Keep `state: queued` in your status report, push nothing, and don't wait " \
             "again until you are told to." % event["detail"]
     if names[0] == "error":
-        return "The watcher kept failing (see detail). Fix what you can, or report it, then run `%s` again." \
-            % queue_command("wait", agent)
+        return "Its checks kept failing (see detail). Fix what you can, or report it. " + watcher_stopped(agent)
     steps = []
     if "turn" in names or "conflict" in names:
         steps.append(REBASE_STEP)
@@ -3370,8 +3383,11 @@ def queue_wait(agent, interval=QUEUE_INTERVAL_SECONDS):
     watcher = QueueWatcher(agent, path, context["target"], profile["queue"]["review_slots"], forge_for(profile),
                            interval)
     kind = agent_info(agent).get("agent")
-    watcher.start()
-    event = watcher.run()
+    try:
+        watcher.start()
+        event = watcher.run()
+    except HerdrError as error:
+        raise HerdrError("%s\n%s" % (error, watcher_stopped(agent)))
     if event["event"] == "replaced":
         return event
     event["next"] = next_step(event, profile["brief"], context["target"])
