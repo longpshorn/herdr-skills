@@ -2906,6 +2906,16 @@ class Deliver(AgentHerdrTest):
         self.assertEqual(len(fake.prompts), 2)
         self.assertEqual((result["verified"], result["attempts"]), ("yes", 2))
 
+    def test_a_lost_pointer_is_resent_once_to_an_agent_that_is_done(self):
+        fake = FakeDeliverHerdr(self.transcript, statuses=["done"], on_prompt=lambda fake, text: None)
+        self.assertEqual(self.deliver(fake)["attempts"], 2)
+        self.assertEqual(len(fake.prompts), 2)
+
+    def test_a_blocked_agent_is_never_sent_a_second_pointer(self):
+        fake = FakeDeliverHerdr(self.transcript, statuses=["blocked"], on_prompt=lambda fake, text: None)
+        self.assertEqual(self.deliver(fake)["verified"], "no")
+        self.assertEqual(len(fake.prompts), 1)
+
     def test_a_pointer_that_never_arrives_is_reported_after_one_resend(self):
         fake = FakeDeliverHerdr(self.transcript, on_prompt=lambda fake, text: None)
         result = self.deliver(fake)

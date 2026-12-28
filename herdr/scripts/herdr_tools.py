@@ -51,8 +51,8 @@
       Send a message as a file plus one pointer line: write it to ~/.cache/herdr/messages/AGENT/ (a pane id becomes a
       file-safe folder name, _pane-...), send "Message from SENDER: read PATH (sha256 ...) and act on it.", then check
       the agent's transcript (Claude agents) that the line arrived intact, the file was read and is unchanged. A
-      pointer that never arrived is resent once, only to an idle agent. Prints JSON; "verified" is yes, no or
-      unverified (other agent kinds). Exits 1 when it is no.
+      pointer that never arrived is resent once, only to an idle or done agent. Prints JSON; "verified" is yes,
+      no or unverified (other agent kinds). Exits 1 when it is no.
   herdr_tools.py wait --name AGENT --until STATES [--timeout-seconds 600]
       Wait until the agent reaches one of the comma-separated STATES. A blank, missing or unknown status means keep
       waiting. Exits 0 on a match, 2 on timeout, 3 when the agent is gone. A recorded child's state changes go to its
@@ -468,7 +468,7 @@ def retire_checks(agent_status, porcelain, mr_state, head_landed, report, worktr
         local.append(check("approved", True, "no open MR to approve"))
     else:
         local.append(check("approved", approval["approved"], approval_detail(approval)))
-    agent = [check("agent", agent_status in ("idle", "done"), "agent is %s" % agent_status)]
+    agent = [check("agent", agent_status in STOPPED, "agent is %s" % agent_status)]
     if report is None and not report_expected:
         return agent + local + [
             check("report", True, "no status report expected: the agent got no brief (spawn.brief: false)"),
@@ -2530,7 +2530,7 @@ def deliver(name, text=None, file=None, topic="message", sender=None, now=None, 
             resend_after_seconds=30, sleep=time.sleep):
     """Write the message to a file, send the agent one pointer line naming it, and verify (Claude agents) that the line
     arrived intact, that the file was read, and that it is unchanged. A pointer that never arrived is resent once, and
-    only to an idle agent: a working agent queues it, and a second copy would make it act twice."""
+    only to a stopped agent: a working agent queues it, and a second copy would make it act twice."""
     import datetime
     if (text is None) == (file is None):
         raise HerdrError("deliver needs exactly one of --text or --file.")
@@ -2560,7 +2560,7 @@ def deliver(name, text=None, file=None, topic="message", sender=None, now=None, 
         if waited >= timeout_seconds:
             break
         status = agent_info(name).get("agent_status")
-        if not state["delivered"] and result["attempts"] == 1 and waited >= resend_after_seconds and status == "idle":
+        if not state["delivered"] and result["attempts"] == 1 and waited >= resend_after_seconds and status in STOPPED:
             herdr("agent", "prompt", name, pointer)
             result["attempts"] = 2
         sleep(poll_seconds)
