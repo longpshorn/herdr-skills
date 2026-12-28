@@ -11,7 +11,7 @@ Agents on one repo share a queue. Each joins it when its work is done; only `rev
 
 1. **Show it:** `herdr_tools.py queue list` (every repo; `--path "<repo>"` for one). Say which MR is in review and for how long, which is next, and explain anything unusual:
    - `held`: the agent gave up its turn to ask a question, shown on its line. Offer `/herdr:ask <agent>`; it takes its place again when it next runs `queue wait`.
-   - `unwatched`: its watcher stopped (a restarted session, or a machine low on memory). Others pass a waiting one. Offer to send, with `/herdr:ask <agent>`, "Run `queue wait` again in the background, as your brief says."
+   - `unwatched`: its watcher stopped: a restarted session, a machine low on memory, or two hours of failed checks (an `error` event). Others pass a waiting one. Offer to send, with `/herdr:ask <agent>`, "Run `queue wait` again in the background, as your brief says."
    - `conflicts`: it would conflict with the target branch today. Its agent resolves that when it is next in line; nothing to do.
    - `turn` for hours: the agent is still rebasing or waiting for its pipeline; `/herdr:peek` it.
 2. **Change it**, only as the user asks:

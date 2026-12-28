@@ -114,7 +114,7 @@ When one agent's MR lands, every other open MR in that repo falls behind. If eac
    | `review-comments` | Someone other than the MR's author left comments, and has paused |
    | `merged` / `closed` | The MR is finished |
    | `held` | You put it on hold |
-   | `error` | About two hours of failed checks in a row |
+   | `error` | Two hours of failed checks in a row, not counting time the machine slept. It exits 1, and the MR is `unwatched` until the agent runs it again |
 
 3. **Take the turn.** The agent rebases, resolves conflicts, runs the checks, pushes once, waits for green, and only then requests review. Before its turn it commits fixes locally and pushes nothing.
 4. **Land.** You merge as before. The next agent's watcher sees it and takes the turn; nothing has to be told.
@@ -124,7 +124,7 @@ An agent that can't resolve a conflict with confidence puts itself on hold and a
 - **Order.** First to join goes first, except that an agent joined with `--after <agent>` waits for that one, and an MR approved early moves up. `/herdr:queue` shows and changes the order. It is kept in `~/.cache/herdr/queues/`, per repo and target branch, on your machine: it covers herdr's agents, not other people's MRs.
 - **One review at a time** is the default. Slow reviews then add up, so a project can raise `queue.review_slots` in its profile, or turn the queue off with `queue.enabled`.
 - **Comments you write yourself** don't wake the agent when it opened the MR with your account: the forge can't tell you apart. Use `/herdr:ask`. A bot's comment counts only when it is on a line of the diff or opens a thread.
-- **A watcher can die**, for example when its session is restarted. Its MR then shows as `unwatched`, others pass it while it waits, and another agent's watcher reminds it once.
+- **A watcher can die**, for example when its session is restarted, or give up after an `error`. Its MR then shows as `unwatched` (within about ten minutes if it died, at once if it gave up), others pass it while it waits, and another agent's watcher reminds it once.
 - **Other coding agents** aren't woken by a background command, so their watcher runs in a sibling pane and sends them the event as a message.
 - **Old git** (before 2.38) can't predict conflicts, so an agent meets them at its turn.
 

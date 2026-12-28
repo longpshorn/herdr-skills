@@ -71,7 +71,7 @@
   herdr_tools.py queue wait --name AGENT [--interval-seconds 60]
       Run in the background: watch the target branch and the MR without waking the agent, and exit with one JSON event
       when it has something to do: turn, conflict (next in line or in review), pipeline-failed, review-comments,
-      merged, closed, held (by someone else), left, or error (exit 1). "next" says what. An agent that isn't Claude also gets it as a message.
+      merged, closed, held (by someone else), left, or error (two hours of failed checks; exit 1, run it again). "next" says what. An agent that isn't Claude also gets it as a message.
   herdr_tools.py queue ready --name AGENT | hold --name AGENT --reason TEXT | leave --name AGENT
       Record that review was requested; give up the turn but keep the place until it waits again; leave the queue.
   herdr_tools.py queue move AGENT (--first | --before AGENT)
@@ -1094,8 +1094,23 @@ def retire_target(target, agents, workspace_list, own_workspace, own_pane):
 # ---- herdr / git I/O ---------------------------------------------------------------------------------------------
 
 
+HERDR_TIMEOUT = 30
+HERDR_QUICK = {("agent", "list"), ("agent", "get"), ("agent", "prompt")}  # the rest may wait by design
+GIT_LOCAL_TIMEOUT = 30
+GIT_QUICK = {"rev-parse", "config"}
+
+
+def run_bounded(name, args, seconds, **options):
+    """Run ARGS for at most SECONDS (None: no limit); NAME is what the error calls it."""
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=seconds, **options)
+    except subprocess.TimeoutExpired:
+        raise HerdrError("%s timed out" % name)
+
+
 def herdr(*args, parse=True):
-    proc = subprocess.run(["herdr", *args], capture_output=True, text=True)
+    proc = run_bounded("herdr %s" % " ".join(args[:2]), ["herdr", *args],
+                       HERDR_TIMEOUT if args[:2] in HERDR_QUICK else None)
     if proc.returncode != 0:
         raise HerdrError((proc.stderr or proc.stdout).strip() or "herdr %s failed" % " ".join(args))
     if not parse:
@@ -1108,9 +1123,8 @@ def herdr(*args, parse=True):
 
 def git_common_dir(path):
     """The .git folder PATH's repo shares between its main checkout and every linked worktree."""
-    proc = subprocess.run(
-        ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True
-    )
+    proc = run_bounded("git rev-parse", ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                       GIT_LOCAL_TIMEOUT)
     if proc.returncode != 0:
         raise HerdrError("%s is not inside a git repository" % path)
     return proc.stdout.strip()
@@ -1163,7 +1177,8 @@ def parent_workspace(path, create=False, wait_seconds=PARENT_WAIT_SECONDS, sleep
 
 
 def git(path, *args):
-    proc = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True)
+    proc = run_bounded("git %s" % args[0], ["git", "-C", path, *args],
+                       GIT_LOCAL_TIMEOUT if args[0] in GIT_QUICK else None)
     return proc.returncode, proc.stdout.strip()
 
 
@@ -1201,13 +1216,13 @@ FORGE_TIMEOUT = 120
 
 
 def run_json(args, cwd):
-    try:
-        proc = subprocess.run(args, capture_output=True, text=True, cwd=cwd, timeout=FORGE_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        raise HerdrError("%s timed out" % " ".join(args[:3]))
+    proc = run_bounded(" ".join(args[:3]), args, FORGE_TIMEOUT, cwd=cwd)
     if proc.returncode != 0:
         raise HerdrError("%s failed: %s" % (" ".join(args[:3]), (proc.stderr or proc.stdout).strip()))
-    return json.loads(proc.stdout or "null")
+    try:
+        return json.loads(proc.stdout or "null")
+    except ValueError:
+        raise HerdrError("%s output was not JSON (%d characters)" % (" ".join(args[:3]), len(proc.stdout)))
 
 
 class GitLabForge:
@@ -2787,10 +2802,11 @@ QUEUE_BUSY_SECONDS = 2 * 3600  # the lease of an agent that was woken, or has ju
 QUEUE_KEEP_DONE_SECONDS = 30 * 24 * 3600
 QUEUE_INTERVAL_SECONDS = 60
 QUEUE_FORGE_POLLS = 5  # ask the forge every this many polls, and whenever the target branch moves
-QUEUE_LEASE_POLLS = 6  # a watcher renews its lease for this many polls, more than its longest back-off
+QUEUE_LEASE_POLLS = 10  # a watcher's lease in polls: longer than its longest back-off plus a poll whose calls time out
 QUEUE_MAX_BACKOFF = 3
-QUEUE_MAX_ERRORS = 40  # failed polls in a row, about two hours at the longest back-off
+QUEUE_GIVE_UP_SECONDS = 2 * 3600  # of unbroken failure, not counting time the machine slept
 GIT_NETWORK_TIMEOUT = 60
+LOCK_TIMEOUT = 60
 
 
 def queue_entry(agent, branch, worktree, opens, after=(), now=None):
@@ -2902,19 +2918,22 @@ def queue_path(remote, target):
 
 @contextlib.contextmanager
 def file_lock(path):
-    """Hold an exclusive lock on PATH, waiting for it. The OS drops it if the process dies."""
+    """Hold an exclusive lock on PATH, waiting up to LOCK_TIMEOUT for it. The OS drops it if the process dies."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "a+b") as handle:
-        if fcntl:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-        else:
-            while True:
-                try:
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                if fcntl:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
                     handle.seek(0)
                     msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    time.sleep(0.05)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise HerdrError("Another process has held the lock %s for %gs." % (path, LOCK_TIMEOUT))
+                time.sleep(0.05)
         try:
             yield
         finally:
@@ -2961,11 +2980,8 @@ def unattended_git_env(path):
 
 
 def git_network(path, *args):
-    try:
-        proc = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=GIT_NETWORK_TIMEOUT,
-                              env=unattended_git_env(path))
-    except subprocess.TimeoutExpired:
-        raise HerdrError("git %s timed out" % args[0])
+    proc = run_bounded("git %s" % args[0], ["git", "-C", path, *args], GIT_NETWORK_TIMEOUT,
+                       env=unattended_git_env(path))
     if proc.returncode != 0:
         raise HerdrError("git %s failed: %s" % (args[0], proc.stderr.strip()))
     return proc.stdout.strip()
@@ -2990,8 +3006,8 @@ def fetch_branch(path, target):
 def conflict_files(path, commit):
     """The files that would conflict if HEAD at PATH met COMMIT, without touching the worktree; None when git can't
     say (before 2.38). A rebase replays each commit, so it can still conflict where this finds nothing."""
-    proc = subprocess.run(["git", "-C", path, "merge-tree", "--write-tree", "--name-only", "--no-messages", commit,
-                           "HEAD"], capture_output=True, text=True)
+    proc = run_bounded("git merge-tree", ["git", "-C", path, "merge-tree", "--write-tree", "--name-only",
+                                          "--no-messages", commit, "HEAD"], GIT_LOCAL_TIMEOUT)
     if proc.returncode == 0:
         return []
     return proc.stdout.splitlines()[1:] or None if proc.returncode == 1 else None
@@ -3016,20 +3032,23 @@ class QueueWatcher:
     """One agent's wait in the queue. Each tick looks at git, the forge and Herdr, then, with the queue locked, saves
     what it saw and decides whether there is something for the agent to do. No agent runs while it waits."""
 
-    def __init__(self, agent, path, target, slots, forge, interval=QUEUE_INTERVAL_SECONDS, now=time.time):
+    def __init__(self, agent, path, target, slots, forge, interval=QUEUE_INTERVAL_SECONDS, now=time.time,
+                 awake=time.monotonic):
         self.agent, self.path, self.target, self.slots, self.forge = agent, path, target, slots, forge
-        self.interval, self.now = interval, now
+        self.interval, self.now, self.awake = interval, now, awake
+        self.lease = QUEUE_LEASE_POLLS * interval
         self.id = "%d-%08x" % (os.getpid(), random.getrandbits(32))
         self.main = self.checked = self.conflicts = None
-        self.forge_at = self.last_tick = self.resumed_at = None
+        self.forge_at = self.last_look = self.resumed_at = None
         self.pending_feedback = None
         self.errors, self.last_error = {"git": 0, "forge": 0}, None
+        self.failing_since = {}
 
     def start(self):
         """Take over as the agent's watcher; waiting again ends a hold."""
         with edit_queue(self.path) as queue:
             entry = find_entry(queue["entries"], self.agent)
-            entry.update(watcher=self.id, lease_until=self.now() + QUEUE_LEASE_POLLS * self.interval, reminded=False)
+            entry.update(watcher=self.id, lease_until=self.now() + self.lease, reminded=False)
             if entry["state"] == HELD:
                 set_queue_state(entry, WAITING, self.now())
 
@@ -3041,10 +3060,7 @@ class QueueWatcher:
             sleep(self.interval * min(1 + max(self.errors.values()), QUEUE_MAX_BACKOFF) * jitter())
 
     def tick(self):
-        now = self.now()
-        if self.last_tick is not None and now - self.last_tick > QUEUE_LEASE_POLLS * self.interval:
-            self.resumed_at = now  # the machine slept, so every other lease looks lapsed too
-        self.last_tick = now
+        now = self.look_at_clock()
         entries = read_queue(self.path)["entries"]
         entry = find_entry(entries, self.agent)
         if entry is None or entry["state"] == DONE or entry["watcher"] != self.id:
@@ -3057,6 +3073,8 @@ class QueueWatcher:
             entry = find_entry(queue["entries"], self.agent)
             if entry is None or entry["state"] == DONE or entry["watcher"] != self.id:
                 return self.ended(entry)
+            now = self.look_at_clock()
+            working = self.unjudged(queue["entries"], statuses, now)
             event = self.decide(queue["entries"], entry, seen, working, set(statuses or {}), now)
             lapsed = [e["agent"] for e in queue["entries"] if e["state"] in (WAITING, TURN, REVIEW)
                       and not e["reminded"] and queue_lapsed(e, now, working)
@@ -3066,6 +3084,17 @@ class QueueWatcher:
         for name in lapsed:
             remind_agent(name)
         return event
+
+    def look_at_clock(self):
+        """The time now, noting whether the machine slept since the last look: every other lease then looks lapsed too.
+        The awake clock runs through a sleep on Windows, where only a gap longer than a lease shows it."""
+        now, awake = self.now(), self.awake()
+        if self.last_look is not None:
+            gap, awake_gap = now - self.last_look[0], awake - self.last_look[1]
+            if gap > self.lease or gap - awake_gap > self.interval:
+                self.resumed_at = now
+        self.last_look = now, awake
+        return now
 
     def ended(self, entry):
         if entry is not None and entry["state"] == HELD:
@@ -3083,8 +3112,8 @@ class QueueWatcher:
             return None
 
     def unjudged(self, entries, statuses, now):
-        """The agents whose lapsed lease doesn't count: ones at work, or everyone right after a sleep."""
-        if statuses is None or (self.resumed_at is not None and now - self.resumed_at < 2 * self.interval):
+        """The agents whose lapsed lease doesn't count: ones at work, or everyone until a lease's length after a sleep."""
+        if statuses is None or (self.resumed_at is not None and now - self.resumed_at < self.lease):
             return {e["agent"] for e in entries}
         return {name for name, status in statuses.items() if status == "working"}
 
@@ -3092,9 +3121,11 @@ class QueueWatcher:
         try:
             result = look()
             self.errors[kind] = 0
+            self.failing_since.pop(kind, None)
             return result
         except HerdrError as error:
             self.errors[kind] += 1
+            self.failing_since.setdefault(kind, self.awake())
             self.last_error = str(error).splitlines()[-1] if str(error) else "unknown error"
             if self.errors[kind] == 1:
                 print("%s, retrying: %s" % (kind, self.last_error), file=sys.stderr, flush=True)
@@ -3146,7 +3177,7 @@ class QueueWatcher:
             if other is not None and other["state"] != DONE:
                 set_queue_state(other, DONE, now, outcome)
         entry.update(conflict=self.conflicts, reminded=False,
-                     lease_until=now + QUEUE_LEASE_POLLS * self.interval)
+                     lease_until=now + self.lease)
         mr, events, details = seen.get("mr"), [], {}
         if mr:
             entry.update(mr=mr["iid"], url=mr.get("web_url"), approved=approved_by_someone(mr))
@@ -3178,12 +3209,14 @@ class QueueWatcher:
                     details["feedback"] = fresh
                     marks["feedback"] += ids
                 self.pending_feedback = ids or None  # a reviewer still writing gets until the next poll
-        if not events and max(self.errors.values()) >= QUEUE_MAX_ERRORS:
+        gave_up = not events and any(self.awake() - since >= QUEUE_GIVE_UP_SECONDS
+                                     for since in self.failing_since.values())
+        if gave_up:
             events.append("error")
             details["detail"] = self.last_error
         if not events:
             return None
-        entry.update(watcher=None, lease_until=now + QUEUE_BUSY_SECONDS)
+        entry.update(watcher=None, lease_until=now + (0 if gave_up else QUEUE_BUSY_SECONDS))
         return dict({"event": events[0], "also": events[1:], "agent": self.agent, "mr": entry["mr"],
                      "url": entry["url"], "state": entry["state"]}, **details)
 
@@ -3295,6 +3328,11 @@ def joined_step(entry, turn, brief, target):
         opening, WAIT_STEP.format(wait=queue_command("wait", entry["agent"])))
 
 
+def watcher_stopped(agent):
+    return "The watcher has stopped, so your MR is unwatched until you run `%s` again in the background." \
+        % queue_command("wait", agent)
+
+
 def next_step(event, brief, target):
     """What the woken agent does now. Only an MR with the turn, or already in review, is pushed."""
     agent, names = event["agent"], [event["event"]] + event.get("also", [])
@@ -3305,8 +3343,7 @@ def next_step(event, brief, target):
         return "Your MR was put on hold: %s. Keep `state: queued` in your status report, push nothing, and don't wait " \
             "again until you are told to." % event["detail"]
     if names[0] == "error":
-        return "The watcher kept failing (see detail). Fix what you can, or report it, then run `%s` again." \
-            % queue_command("wait", agent)
+        return "Its checks kept failing (see detail). Fix what you can, or report it. " + watcher_stopped(agent)
     steps = []
     if "turn" in names or "conflict" in names:
         steps.append(REBASE_STEP)
@@ -3357,8 +3394,11 @@ def queue_wait(agent, interval=QUEUE_INTERVAL_SECONDS):
     watcher = QueueWatcher(agent, path, context["target"], profile["queue"]["review_slots"], forge_for(profile),
                            interval)
     kind = agent_info(agent).get("agent")
-    watcher.start()
-    event = watcher.run()
+    try:
+        watcher.start()
+        event = watcher.run()
+    except HerdrError as error:
+        raise HerdrError("%s\n%s" % (error, watcher_stopped(agent)))
     if event["event"] == "replaced":
         return event
     event["next"] = next_step(event, profile["brief"], context["target"])

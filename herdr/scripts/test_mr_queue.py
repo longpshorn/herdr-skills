@@ -227,6 +227,56 @@ for n in range(20):
 """
 
 
+def stand_in(code):
+    """Run CODE in place of whatever command the helper starts, keeping its timeout: a CLI that hangs or drops."""
+    real = subprocess.run
+    return mock.patch.object(ht.subprocess, "run",
+                             lambda args, **options: real([sys.executable, "-c", code], **options))
+
+
+HANG = "import time; time.sleep(20)"
+
+
+class BoundedCalls(base.HomeTest):
+    """Nothing the watcher starts, or waits for, can hold it for ever."""
+
+    def test_a_herdr_that_hangs_is_an_error(self):
+        with stand_in(HANG), mock.patch.object(ht, "HERDR_TIMEOUT", 0.2):
+            for call in (ht.agent_list, lambda: ht.agent_info("a"), lambda: ht.herdr("agent", "prompt", "a", "hi")):
+                with self.assertRaisesRegex(ht.HerdrError, "herdr agent .*timed out"):
+                    call()
+
+    def test_a_herdr_command_that_waits_by_design_is_not_cut_short(self):
+        with stand_in("import time; time.sleep(0.5); print('{}')"), mock.patch.object(ht, "HERDR_TIMEOUT", 0.1):
+            self.assertEqual(ht.herdr("agent", "start", "a", "--timeout", "60000"), {})
+
+    def test_a_local_git_that_hangs_is_an_error(self):
+        with stand_in(HANG), mock.patch.object(ht, "GIT_LOCAL_TIMEOUT", 0.2):
+            for call in (lambda: ht.git(".", "rev-parse", "HEAD"), lambda: ht.git(".", "config", "core.sshCommand"),
+                         lambda: ht.git_common_dir("."), lambda: ht.conflict_files(".", "abc")):
+                with self.assertRaisesRegex(ht.HerdrError, "git .*timed out"):
+                    call()
+
+    def test_a_network_git_that_hangs_is_an_error(self):
+        with mock.patch.object(ht, "unattended_git_env", lambda path: None), stand_in(HANG), \
+                mock.patch.object(ht, "GIT_NETWORK_TIMEOUT", 0.2):
+            with self.assertRaisesRegex(ht.HerdrError, "git .*timed out"):
+                ht.remote_head(".", "main")
+
+    def test_a_forge_reply_cut_off_by_a_dropped_connection_is_an_error(self):
+        with stand_in("print('[{\"iid\": 1,')"):
+            for forge in (ht.GitLabForge("."), ht.GitHubForge(".")):
+                with self.assertRaisesRegex(ht.HerdrError, "not JSON"):
+                    forge.find("feat/a")
+
+    def test_a_lock_that_is_never_released_is_an_error(self):
+        path = ht.queue_path("x/app", "main")
+        with ht.edit_queue(path), mock.patch.object(ht, "LOCK_TIMEOUT", 0.2):
+            with self.assertRaisesRegex(ht.HerdrError, "lock"):
+                ht.read_queue(path)
+        self.assertEqual(ht.read_queue(path)["entries"], [])
+
+
 class QueueFile(base.HomeTest):
     def test_one_file_per_repo_and_target_however_origin_is_written(self):
         paths = {ht.queue_path(remote, "main") for remote in (
@@ -327,7 +377,7 @@ class WatcherTest(base.HomeTest):
             patcher = mock.patch.object(ht, name, fake)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.watchers = {}
+        self.watchers, self.asleep = {}, 0
 
     def fake_remote_head(self, path, target):
         if isinstance(self.main, Exception):
@@ -345,7 +395,7 @@ class WatcherTest(base.HomeTest):
 
     def watcher(self, agent, slots=1):
         self.watchers[agent] = ht.QueueWatcher(agent, self.path, "main", slots, self.forge, self.INTERVAL,
-                                               now=lambda: self.clock)
+                                               now=lambda: self.clock, awake=lambda: self.clock - self.asleep)
         self.watchers[agent].start()
         return self.watchers[agent]
 
@@ -512,6 +562,58 @@ class Watcher(WatcherTest):
         self.assertIsNone(self.tick("b"))
         self.assertEqual(self.ticks("b")["event"], "turn")
 
+    def test_many_short_sleeps_count_as_sleep(self):
+        self.queue(entry("a", "turn"), entry("b"))
+        self.watcher("a"), self.watcher("b")
+        with ht.edit_queue(self.path) as queue:
+            queue["entries"][0]["state"] = "turn"
+        self.tick("b")
+        for _ in range(12):
+            self.asleep += 4 * self.INTERVAL
+            self.assertIsNone(self.tick("b", advance=5 * self.INTERVAL))
+        self.assertEqual((self.reminded, self.entry("a")["state"]), ([], "turn"))
+        self.assertEqual(self.ticks("b", ht.QUEUE_LEASE_POLLS + 1)["event"], "turn")
+
+    def test_a_sleep_during_a_poll_judges_no_one_either(self):
+        self.queue(entry("a", "turn"), entry("b"))
+        self.watcher("b")
+        self.assertIsNone(self.tick("b"))
+
+        def sleeps(path, target):
+            self.clock += 8 * HOUR
+            return "m1"
+
+        with mock.patch.object(ht, "remote_head", sleeps):
+            self.assertIsNone(self.tick("b"))
+        self.assertIsNone(self.tick("b"))
+        self.assertEqual((self.reminded, self.entry("a")["state"]), ([], "turn"))
+
+    def test_after_a_sleep_a_watcher_whose_calls_time_out_still_has_time_to_poll(self):
+        self.queue(entry("a", "review"), entry("b", "review"))
+        self.watcher("a"), self.watcher("b")
+        self.tick("b"), self.tick("b", advance=8 * HOUR)
+        for _ in range(ht.QUEUE_LEASE_POLLS - 1):
+            self.tick("b")
+        self.assertEqual(self.reminded, [])
+        self.ticks("b", 3)
+        self.assertEqual(self.reminded, ["a"])
+
+    def test_the_lease_outlasts_the_slowest_poll_that_still_works(self):
+        slowest = ht.HERDR_TIMEOUT + 2 * ht.GIT_NETWORK_TIMEOUT + ht.LOCK_TIMEOUT + ht.FORGE_TIMEOUT
+        backoff = 1.1 * ht.QUEUE_MAX_BACKOFF * ht.QUEUE_INTERVAL_SECONDS
+        self.assertGreater(ht.QUEUE_LEASE_POLLS * ht.QUEUE_INTERVAL_SECONDS, slowest + backoff)
+
+    def test_the_lease_runs_from_the_end_of_a_poll(self):
+        self.two()
+
+        def slow(path, target):
+            self.clock += 300
+            return "m1"
+
+        with mock.patch.object(ht, "remote_head", slow):
+            self.tick("b")
+        self.assertEqual(self.entry("b")["lease_until"], self.clock + ht.QUEUE_LEASE_POLLS * self.INTERVAL)
+
     def test_each_poll_renews_the_lease_and_a_wake_up_gives_time_to_work(self):
         self.two()
         self.tick("b")
@@ -542,20 +644,95 @@ class Watcher(WatcherTest):
         self.watcher("b")
         self.assertEqual((self.entry("b")["state"], self.entry("b")["reason"]), ("waiting", None))
 
+    def failing_for(self, agent, seconds):
+        """Poll for SECONDS and return the event that ended it, if any."""
+        end = self.clock + seconds
+        while self.clock + self.INTERVAL <= end:
+            event = self.tick(agent)
+            if event:
+                return event
+
     def test_errors_are_ridden_out_and_only_a_long_run_of_them_wakes_the_agent(self):
         self.two()
         self.main = ht.HerdrError("Could not resolve host")
-        for _ in range(ht.QUEUE_MAX_ERRORS - 1):
-            self.assertIsNone(self.tick("b"))
+        self.assertIsNone(self.failing_for("b", ht.QUEUE_GIVE_UP_SECONDS))
         self.assertGreater(self.entry("b")["lease_until"], self.clock)
         event = self.tick("b")
         self.assertEqual(event["event"], "error")
         self.assertIn("resolve host", event["detail"])
 
+    def test_one_good_poll_starts_the_count_again(self):
+        self.two()
+        for _ in range(2):
+            self.main = ht.HerdrError("offline")
+            self.assertIsNone(self.failing_for("b", ht.QUEUE_GIVE_UP_SECONDS))
+            self.main = "m1"
+            self.assertIsNone(self.tick("b"))
+
+    def test_slow_failures_end_the_wait_as_soon_as_quick_ones(self):
+        self.two()
+        began = self.clock
+
+        def hang(path, target):
+            self.clock += ht.GIT_NETWORK_TIMEOUT
+            raise ht.HerdrError("git ls-remote timed out")
+
+        with mock.patch.object(ht, "remote_head", hang):
+            event = self.watchers["b"].run(sleep=lambda s: setattr(self, "clock", self.clock + s))
+        self.assertEqual(event["event"], "error")
+        self.assertLess(self.clock - began, ht.QUEUE_GIVE_UP_SECONDS + 10 * self.INTERVAL)
+
+    def test_a_night_asleep_is_not_a_long_run_of_errors(self):
+        self.two()
+        self.main = ht.HerdrError("offline")
+        self.tick("b")
+        self.asleep += 8 * HOUR
+        self.assertIsNone(self.tick("b", advance=8 * HOUR + self.INTERVAL))
+
+    def test_a_watcher_that_gave_up_shows_as_unwatched_at_once(self):
+        self.two()
+        self.main = ht.HerdrError("offline")
+        self.assertEqual(self.failing_for("b", 2 * ht.QUEUE_GIVE_UP_SECONDS)["event"], "error")
+        queue = dict(ht.read_queue(self.path), repo="r", target="main")
+        self.assertRegex(ht.format_queues([queue], set(), self.clock + 1), r"b +waiting .*unwatched")
+
     def test_a_forge_that_keeps_failing_is_noticed_although_git_works(self):
         self.two()
         self.forge.error = "401 Unauthorized"
-        self.assertIn("401", self.ticks("b", ht.QUEUE_MAX_ERRORS + 1)["detail"])
+        self.assertIn("401", self.failing_for("b", 2 * ht.QUEUE_GIVE_UP_SECONDS)["detail"])
+
+    def wait_on_a_forge_cli(self, code, timeout=ht.FORGE_TIMEOUT):
+        self.queue(entry("b", "review", mr=1))
+        self.forge = ht.GitLabForge(".")
+        watcher = self.watcher("b")
+        with stand_in(code), mock.patch.object(ht, "FORGE_TIMEOUT", timeout), \
+                mock.patch.object(ht, "QUEUE_GIVE_UP_SECONDS", 5 * self.INTERVAL):
+            return watcher.run(sleep=lambda s: setattr(self, "clock", self.clock + s))
+
+    def test_a_forge_cli_that_hangs_every_time_ends_the_wait(self):
+        event = self.wait_on_a_forge_cli(HANG, timeout=0.2)
+        self.assertEqual((event["event"], "timed out" in event["detail"]), ("error", True))
+
+    def test_a_forge_cli_that_drops_every_time_ends_the_wait(self):
+        event = self.wait_on_a_forge_cli("print('{\"iid\": 1,')")
+        self.assertEqual((event["event"], "not JSON" in event["detail"]), ("error", True))
+
+    def test_a_dropped_forge_connection_is_retried_until_it_answers(self):
+        self.two()
+        self.forge.error = "connection reset by peer"
+
+        def sleep(seconds):
+            self.clock += seconds
+            if self.watchers["b"].errors["forge"] == 3:
+                self.forge.error = None
+                self.forge.of("a")["state"] = "merged"
+
+        self.assertEqual(self.watchers["b"].run(sleep=sleep)["event"], "turn")
+
+    def test_a_healthy_wait_has_no_time_limit(self):
+        self.two()
+        for _ in range(3 * ht.QUEUE_GIVE_UP_SECONDS // self.INTERVAL):
+            self.assertIsNone(self.tick("b"))
 
     def test_the_forge_is_asked_less_often_than_git(self):
         self.forge = QueueForge(a={})
@@ -826,8 +1003,18 @@ class QueueCli(base.CliTest):
     def test_a_replaced_watcher_messages_no_one(self):
         self.assertEqual(self.wait({"event": "replaced", "agent": "b"}, kind="codex")[2], [])
 
-    def test_a_long_run_of_errors_exits_1(self):
-        self.assertEqual(self.wait(dict(self.EVENT, event="error", detail="401"))[0], 1)
+    def test_a_long_run_of_errors_exits_1_and_says_to_wait_again(self):
+        code, event, _ = self.wait(dict(self.EVENT, event="error", detail="401"))
+        self.assertEqual(code, 1)
+        self.assertRegex(event["next"], r"stopped.*queue wait --name b` again")
+
+    def test_a_queue_that_stays_locked_exits_1_and_says_to_wait_again(self):
+        self.join("a")
+        with mock.patch.object(ht.QueueWatcher, "run", side_effect=ht.HerdrError("Another process has held the lock")), \
+                mock.patch.object(ht, "forge_for", lambda profile: None):
+            code, out, err = self.run_main("queue", "wait", "--name", "a")
+        self.assertEqual((code, out), (1, ""))
+        self.assertRegex(err, r"(?s)held the lock.*stopped.*queue wait --name a` again")
 
     def test_only_an_mr_with_the_turn_or_in_review_is_told_to_push(self):
         for event in ("conflict", "pipeline-failed", "review-comments"):
