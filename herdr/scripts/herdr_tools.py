@@ -1103,13 +1103,18 @@ def herdr(*args, parse=True):
         raise HerdrError("`herdr %s` output was not JSON: %s" % (" ".join(args[:2]), proc.stdout.strip()[:200] or "(empty)"))
 
 
-def repo_root(path):
+def git_common_dir(path):
+    """The .git folder PATH's repo shares between its main checkout and every linked worktree."""
     proc = subprocess.run(
         ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True
     )
     if proc.returncode != 0:
         raise HerdrError("%s is not inside a git repository" % path)
-    return repo_root_from_common_dir(proc.stdout.strip())
+    return proc.stdout.strip()
+
+
+def repo_root(path):
+    return repo_root_from_common_dir(git_common_dir(path))
 
 
 def workspaces():
@@ -2975,8 +2980,10 @@ def remote_head(path, target):
 
 def fetch_branch(path, target):
     """Fetch TARGET's commits without moving origin/TARGET: worktrees share that ref, and fetching at the same moment
-    fails for all but one with "cannot lock ref"."""
-    git_network(path, "fetch", "-q", "--refmap=", "origin", "refs/heads/" + target)
+    fails for all but one with "cannot lock ref". They share the object store too, and on Windows two fetches writing
+    the same object can fail with "Permission denied", so one fetches at a time; the rest then find it already there."""
+    with file_lock(os.path.join(git_common_dir(path), "herdr-fetch.lock")):
+        git_network(path, "fetch", "-q", "--refmap=", "origin", "refs/heads/" + target)
 
 
 def conflict_files(path, commit):

@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import shutil
 import unittest
 import time
@@ -632,15 +633,36 @@ class QueueGit(unittest.TestCase):
         with self.assertRaises(ht.HerdrError):
             ht.remote_head(self.work, "main")
 
-    def test_worktrees_of_one_repo_can_all_fetch_at_once(self):
+    def worktrees(self):
         trees = [os.path.join(self.root, "w%d" % n) for n in range(4)]
         for n, tree in enumerate(trees):
             run_git(self.work, "worktree", "add", "-q", "-b", "b%d" % n, tree, "main")
+        return trees
+
+    def test_worktrees_of_one_repo_fetch_one_at_a_time(self):
+        trees, inside, seen = self.worktrees(), [], []
+
+        def fetch(path, *args):
+            inside.append(path)
+            time.sleep(0.2)
+            seen.append(len(inside))
+            inside.remove(path)
+
+        with mock.patch.object(ht, "git_network", fetch):
+            threads = [threading.Thread(target=ht.fetch_branch, args=(tree, "main")) for tree in trees]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(seen, [1] * 4)
+
+    def test_worktrees_of_one_repo_can_all_fetch_at_once(self):
+        trees = self.worktrees()
         pusher = os.path.join(self.root, "pusher")
         subprocess.run(["git", "clone", "-q", "-b", "main", self.origin, pusher], check=True, capture_output=True)
         scripts = os.path.dirname(os.path.abspath(ht.__file__))
         code = "import sys; sys.path.insert(0, sys.argv[1]); import herdr_tools as ht; ht.fetch_branch(sys.argv[2], 'main')"
-        for turn in range(4):
+        for turn in range(20):
             run_git(pusher, "commit", "-q", "--allow-empty", "-m", "c%d" % turn)
             run_git(pusher, "push", "-q", "origin", "main")
             head = ht.git(pusher, "rev-parse", "HEAD")[1]
