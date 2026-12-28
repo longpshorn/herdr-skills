@@ -562,6 +562,58 @@ class Watcher(WatcherTest):
         self.assertIsNone(self.tick("b"))
         self.assertEqual(self.ticks("b")["event"], "turn")
 
+    def test_many_short_sleeps_count_as_sleep(self):
+        self.queue(entry("a", "turn"), entry("b"))
+        self.watcher("a"), self.watcher("b")
+        with ht.edit_queue(self.path) as queue:
+            queue["entries"][0]["state"] = "turn"
+        self.tick("b")
+        for _ in range(12):
+            self.asleep += 4 * self.INTERVAL
+            self.assertIsNone(self.tick("b", advance=5 * self.INTERVAL))
+        self.assertEqual((self.reminded, self.entry("a")["state"]), ([], "turn"))
+        self.assertEqual(self.ticks("b", ht.QUEUE_LEASE_POLLS + 1)["event"], "turn")
+
+    def test_a_sleep_during_a_poll_judges_no_one_either(self):
+        self.queue(entry("a", "turn"), entry("b"))
+        self.watcher("b")
+        self.assertIsNone(self.tick("b"))
+
+        def sleeps(path, target):
+            self.clock += 8 * HOUR
+            return "m1"
+
+        with mock.patch.object(ht, "remote_head", sleeps):
+            self.assertIsNone(self.tick("b"))
+        self.assertIsNone(self.tick("b"))
+        self.assertEqual((self.reminded, self.entry("a")["state"]), ([], "turn"))
+
+    def test_after_a_sleep_a_watcher_whose_calls_time_out_still_has_time_to_poll(self):
+        self.queue(entry("a", "review"), entry("b", "review"))
+        self.watcher("a"), self.watcher("b")
+        self.tick("b"), self.tick("b", advance=8 * HOUR)
+        for _ in range(ht.QUEUE_LEASE_POLLS - 1):
+            self.tick("b")
+        self.assertEqual(self.reminded, [])
+        self.ticks("b", 3)
+        self.assertEqual(self.reminded, ["a"])
+
+    def test_the_lease_outlasts_the_slowest_poll_that_still_works(self):
+        slowest = ht.HERDR_TIMEOUT + 2 * ht.GIT_NETWORK_TIMEOUT + ht.LOCK_TIMEOUT + ht.FORGE_TIMEOUT
+        backoff = 1.1 * ht.QUEUE_MAX_BACKOFF * ht.QUEUE_INTERVAL_SECONDS
+        self.assertGreater(ht.QUEUE_LEASE_POLLS * ht.QUEUE_INTERVAL_SECONDS, slowest + backoff)
+
+    def test_the_lease_runs_from_the_end_of_a_poll(self):
+        self.two()
+
+        def slow(path, target):
+            self.clock += 300
+            return "m1"
+
+        with mock.patch.object(ht, "remote_head", slow):
+            self.tick("b")
+        self.assertEqual(self.entry("b")["lease_until"], self.clock + ht.QUEUE_LEASE_POLLS * self.INTERVAL)
+
     def test_each_poll_renews_the_lease_and_a_wake_up_gives_time_to_work(self):
         self.two()
         self.tick("b")
@@ -649,16 +701,16 @@ class Watcher(WatcherTest):
         self.forge.error = "401 Unauthorized"
         self.assertIn("401", self.failing_for("b", 2 * ht.QUEUE_GIVE_UP_SECONDS)["detail"])
 
-    def wait_on_a_forge_cli(self, code):
+    def wait_on_a_forge_cli(self, code, timeout=ht.FORGE_TIMEOUT):
         self.queue(entry("b", "review", mr=1))
         self.forge = ht.GitLabForge(".")
         watcher = self.watcher("b")
-        with stand_in(code), mock.patch.object(ht, "FORGE_TIMEOUT", 0.2), \
+        with stand_in(code), mock.patch.object(ht, "FORGE_TIMEOUT", timeout), \
                 mock.patch.object(ht, "QUEUE_GIVE_UP_SECONDS", 5 * self.INTERVAL):
             return watcher.run(sleep=lambda s: setattr(self, "clock", self.clock + s))
 
     def test_a_forge_cli_that_hangs_every_time_ends_the_wait(self):
-        event = self.wait_on_a_forge_cli(HANG)
+        event = self.wait_on_a_forge_cli(HANG, timeout=0.2)
         self.assertEqual((event["event"], "timed out" in event["detail"]), ("error", True))
 
     def test_a_forge_cli_that_drops_every_time_ends_the_wait(self):

@@ -71,7 +71,7 @@
   herdr_tools.py queue wait --name AGENT [--interval-seconds 60]
       Run in the background: watch the target branch and the MR without waking the agent, and exit with one JSON event
       when it has something to do: turn, conflict (next in line or in review), pipeline-failed, review-comments,
-      merged, closed, held (by someone else), left, or error (exit 1). "next" says what. An agent that isn't Claude also gets it as a message.
+      merged, closed, held (by someone else), left, or error (two hours of failed checks; exit 1, run it again). "next" says what. An agent that isn't Claude also gets it as a message.
   herdr_tools.py queue ready --name AGENT | hold --name AGENT --reason TEXT | leave --name AGENT
       Record that review was requested; give up the turn but keep the place until it waits again; leave the queue.
   herdr_tools.py queue move AGENT (--first | --before AGENT)
@@ -2802,7 +2802,7 @@ QUEUE_BUSY_SECONDS = 2 * 3600  # the lease of an agent that was woken, or has ju
 QUEUE_KEEP_DONE_SECONDS = 30 * 24 * 3600
 QUEUE_INTERVAL_SECONDS = 60
 QUEUE_FORGE_POLLS = 5  # ask the forge every this many polls, and whenever the target branch moves
-QUEUE_LEASE_POLLS = 6  # a watcher renews its lease for this many polls, more than its longest back-off
+QUEUE_LEASE_POLLS = 10  # a watcher's lease in polls: longer than its longest back-off plus a poll whose calls time out
 QUEUE_MAX_BACKOFF = 3
 QUEUE_GIVE_UP_SECONDS = 2 * 3600  # of unbroken failure, not counting time the machine slept
 GIT_NETWORK_TIMEOUT = 60
@@ -3036,9 +3036,10 @@ class QueueWatcher:
                  awake=time.monotonic):
         self.agent, self.path, self.target, self.slots, self.forge = agent, path, target, slots, forge
         self.interval, self.now, self.awake = interval, now, awake
+        self.lease = QUEUE_LEASE_POLLS * interval
         self.id = "%d-%08x" % (os.getpid(), random.getrandbits(32))
         self.main = self.checked = self.conflicts = None
-        self.forge_at = self.last_tick = self.resumed_at = None
+        self.forge_at = self.last_look = self.resumed_at = None
         self.pending_feedback = None
         self.errors, self.last_error = {"git": 0, "forge": 0}, None
         self.failing_since = {}
@@ -3047,7 +3048,7 @@ class QueueWatcher:
         """Take over as the agent's watcher; waiting again ends a hold."""
         with edit_queue(self.path) as queue:
             entry = find_entry(queue["entries"], self.agent)
-            entry.update(watcher=self.id, lease_until=self.now() + QUEUE_LEASE_POLLS * self.interval, reminded=False)
+            entry.update(watcher=self.id, lease_until=self.now() + self.lease, reminded=False)
             if entry["state"] == HELD:
                 set_queue_state(entry, WAITING, self.now())
 
@@ -3059,10 +3060,7 @@ class QueueWatcher:
             sleep(self.interval * min(1 + max(self.errors.values()), QUEUE_MAX_BACKOFF) * jitter())
 
     def tick(self):
-        now = self.now()
-        if self.last_tick is not None and now - self.last_tick > QUEUE_LEASE_POLLS * self.interval:
-            self.resumed_at = now  # the machine slept, so every other lease looks lapsed too
-        self.last_tick = now
+        now = self.look_at_clock()
         entries = read_queue(self.path)["entries"]
         entry = find_entry(entries, self.agent)
         if entry is None or entry["state"] == DONE or entry["watcher"] != self.id:
@@ -3075,6 +3073,8 @@ class QueueWatcher:
             entry = find_entry(queue["entries"], self.agent)
             if entry is None or entry["state"] == DONE or entry["watcher"] != self.id:
                 return self.ended(entry)
+            now = self.look_at_clock()
+            working = self.unjudged(queue["entries"], statuses, now)
             event = self.decide(queue["entries"], entry, seen, working, set(statuses or {}), now)
             lapsed = [e["agent"] for e in queue["entries"] if e["state"] in (WAITING, TURN, REVIEW)
                       and not e["reminded"] and queue_lapsed(e, now, working)
@@ -3084,6 +3084,17 @@ class QueueWatcher:
         for name in lapsed:
             remind_agent(name)
         return event
+
+    def look_at_clock(self):
+        """The time now, noting whether the machine slept since the last look: every other lease then looks lapsed too.
+        The awake clock runs through a sleep on Windows, where only a gap longer than a lease shows it."""
+        now, awake = self.now(), self.awake()
+        if self.last_look is not None:
+            gap, awake_gap = now - self.last_look[0], awake - self.last_look[1]
+            if gap > self.lease or gap - awake_gap > self.interval:
+                self.resumed_at = now
+        self.last_look = now, awake
+        return now
 
     def ended(self, entry):
         if entry is not None and entry["state"] == HELD:
@@ -3101,8 +3112,8 @@ class QueueWatcher:
             return None
 
     def unjudged(self, entries, statuses, now):
-        """The agents whose lapsed lease doesn't count: ones at work, or everyone right after a sleep."""
-        if statuses is None or (self.resumed_at is not None and now - self.resumed_at < 2 * self.interval):
+        """The agents whose lapsed lease doesn't count: ones at work, or everyone until a lease's length after a sleep."""
+        if statuses is None or (self.resumed_at is not None and now - self.resumed_at < self.lease):
             return {e["agent"] for e in entries}
         return {name for name, status in statuses.items() if status == "working"}
 
@@ -3166,7 +3177,7 @@ class QueueWatcher:
             if other is not None and other["state"] != DONE:
                 set_queue_state(other, DONE, now, outcome)
         entry.update(conflict=self.conflicts, reminded=False,
-                     lease_until=now + QUEUE_LEASE_POLLS * self.interval)
+                     lease_until=now + self.lease)
         mr, events, details = seen.get("mr"), [], {}
         if mr:
             entry.update(mr=mr["iid"], url=mr.get("web_url"), approved=approved_by_someone(mr))
