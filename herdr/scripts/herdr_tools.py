@@ -1094,8 +1094,23 @@ def retire_target(target, agents, workspace_list, own_workspace, own_pane):
 # ---- herdr / git I/O ---------------------------------------------------------------------------------------------
 
 
+HERDR_TIMEOUT = 30
+HERDR_QUICK = {("agent", "list"), ("agent", "get"), ("agent", "prompt")}  # the rest may wait by design
+GIT_LOCAL_TIMEOUT = 30
+GIT_QUICK = {"rev-parse", "config"}
+
+
+def run_bounded(name, args, seconds, **options):
+    """Run ARGS for at most SECONDS (None: no limit); NAME is what the error calls it."""
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=seconds, **options)
+    except subprocess.TimeoutExpired:
+        raise HerdrError("%s timed out" % name)
+
+
 def herdr(*args, parse=True):
-    proc = subprocess.run(["herdr", *args], capture_output=True, text=True)
+    proc = run_bounded("herdr %s" % " ".join(args[:2]), ["herdr", *args],
+                       HERDR_TIMEOUT if args[:2] in HERDR_QUICK else None)
     if proc.returncode != 0:
         raise HerdrError((proc.stderr or proc.stdout).strip() or "herdr %s failed" % " ".join(args))
     if not parse:
@@ -1108,9 +1123,8 @@ def herdr(*args, parse=True):
 
 def git_common_dir(path):
     """The .git folder PATH's repo shares between its main checkout and every linked worktree."""
-    proc = subprocess.run(
-        ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True
-    )
+    proc = run_bounded("git rev-parse", ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                       GIT_LOCAL_TIMEOUT)
     if proc.returncode != 0:
         raise HerdrError("%s is not inside a git repository" % path)
     return proc.stdout.strip()
@@ -1163,7 +1177,8 @@ def parent_workspace(path, create=False, wait_seconds=PARENT_WAIT_SECONDS, sleep
 
 
 def git(path, *args):
-    proc = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True)
+    proc = run_bounded("git %s" % args[0], ["git", "-C", path, *args],
+                       GIT_LOCAL_TIMEOUT if args[0] in GIT_QUICK else None)
     return proc.returncode, proc.stdout.strip()
 
 
@@ -1201,10 +1216,7 @@ FORGE_TIMEOUT = 120
 
 
 def run_json(args, cwd):
-    try:
-        proc = subprocess.run(args, capture_output=True, text=True, cwd=cwd, timeout=FORGE_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        raise HerdrError("%s timed out" % " ".join(args[:3]))
+    proc = run_bounded(" ".join(args[:3]), args, FORGE_TIMEOUT, cwd=cwd)
     if proc.returncode != 0:
         raise HerdrError("%s failed: %s" % (" ".join(args[:3]), (proc.stderr or proc.stdout).strip()))
     return json.loads(proc.stdout or "null")
@@ -2791,6 +2803,7 @@ QUEUE_LEASE_POLLS = 6  # a watcher renews its lease for this many polls, more th
 QUEUE_MAX_BACKOFF = 3
 QUEUE_MAX_ERRORS = 40  # failed polls in a row, about two hours at the longest back-off
 GIT_NETWORK_TIMEOUT = 60
+LOCK_TIMEOUT = 60
 
 
 def queue_entry(agent, branch, worktree, opens, after=(), now=None):
@@ -2902,19 +2915,22 @@ def queue_path(remote, target):
 
 @contextlib.contextmanager
 def file_lock(path):
-    """Hold an exclusive lock on PATH, waiting for it. The OS drops it if the process dies."""
+    """Hold an exclusive lock on PATH, waiting up to LOCK_TIMEOUT for it. The OS drops it if the process dies."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "a+b") as handle:
-        if fcntl:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-        else:
-            while True:
-                try:
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                if fcntl:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
                     handle.seek(0)
                     msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    time.sleep(0.05)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise HerdrError("Another process has held the lock %s for %gs." % (path, LOCK_TIMEOUT))
+                time.sleep(0.05)
         try:
             yield
         finally:
@@ -2961,11 +2977,8 @@ def unattended_git_env(path):
 
 
 def git_network(path, *args):
-    try:
-        proc = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=GIT_NETWORK_TIMEOUT,
-                              env=unattended_git_env(path))
-    except subprocess.TimeoutExpired:
-        raise HerdrError("git %s timed out" % args[0])
+    proc = run_bounded("git %s" % args[0], ["git", "-C", path, *args], GIT_NETWORK_TIMEOUT,
+                       env=unattended_git_env(path))
     if proc.returncode != 0:
         raise HerdrError("git %s failed: %s" % (args[0], proc.stderr.strip()))
     return proc.stdout.strip()
@@ -2990,8 +3003,8 @@ def fetch_branch(path, target):
 def conflict_files(path, commit):
     """The files that would conflict if HEAD at PATH met COMMIT, without touching the worktree; None when git can't
     say (before 2.38). A rebase replays each commit, so it can still conflict where this finds nothing."""
-    proc = subprocess.run(["git", "-C", path, "merge-tree", "--write-tree", "--name-only", "--no-messages", commit,
-                           "HEAD"], capture_output=True, text=True)
+    proc = run_bounded("git merge-tree", ["git", "-C", path, "merge-tree", "--write-tree", "--name-only",
+                                          "--no-messages", commit, "HEAD"], GIT_LOCAL_TIMEOUT)
     if proc.returncode == 0:
         return []
     return proc.stdout.splitlines()[1:] or None if proc.returncode == 1 else None

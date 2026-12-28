@@ -227,6 +227,50 @@ for n in range(20):
 """
 
 
+def stand_in(code):
+    """Run CODE in place of whatever command the helper starts, keeping its timeout: a CLI that hangs or drops."""
+    real = subprocess.run
+    return mock.patch.object(ht.subprocess, "run",
+                             lambda args, **options: real([sys.executable, "-c", code], **options))
+
+
+HANG = "import time; time.sleep(20)"
+
+
+class BoundedCalls(base.HomeTest):
+    """Nothing the watcher starts, or waits for, can hold it for ever."""
+
+    def test_a_herdr_that_hangs_is_an_error(self):
+        with stand_in(HANG), mock.patch.object(ht, "HERDR_TIMEOUT", 0.2):
+            for call in (ht.agent_list, lambda: ht.agent_info("a"), lambda: ht.herdr("agent", "prompt", "a", "hi")):
+                with self.assertRaisesRegex(ht.HerdrError, "herdr agent .*timed out"):
+                    call()
+
+    def test_a_herdr_command_that_waits_by_design_is_not_cut_short(self):
+        with stand_in("import time; time.sleep(0.5); print('{}')"), mock.patch.object(ht, "HERDR_TIMEOUT", 0.1):
+            self.assertEqual(ht.herdr("agent", "start", "a", "--timeout", "60000"), {})
+
+    def test_a_local_git_that_hangs_is_an_error(self):
+        with stand_in(HANG), mock.patch.object(ht, "GIT_LOCAL_TIMEOUT", 0.2):
+            for call in (lambda: ht.git(".", "rev-parse", "HEAD"), lambda: ht.git(".", "config", "core.sshCommand"),
+                         lambda: ht.git_common_dir("."), lambda: ht.conflict_files(".", "abc")):
+                with self.assertRaisesRegex(ht.HerdrError, "git .*timed out"):
+                    call()
+
+    def test_a_network_git_that_hangs_is_an_error(self):
+        with mock.patch.object(ht, "unattended_git_env", lambda path: None), stand_in(HANG), \
+                mock.patch.object(ht, "GIT_NETWORK_TIMEOUT", 0.2):
+            with self.assertRaisesRegex(ht.HerdrError, "git .*timed out"):
+                ht.remote_head(".", "main")
+
+    def test_a_lock_that_is_never_released_is_an_error(self):
+        path = ht.queue_path("x/app", "main")
+        with ht.edit_queue(path), mock.patch.object(ht, "LOCK_TIMEOUT", 0.2):
+            with self.assertRaisesRegex(ht.HerdrError, "lock"):
+                ht.read_queue(path)
+        self.assertEqual(ht.read_queue(path)["entries"], [])
+
+
 class QueueFile(base.HomeTest):
     def test_one_file_per_repo_and_target_however_origin_is_written(self):
         paths = {ht.queue_path(remote, "main") for remote in (
