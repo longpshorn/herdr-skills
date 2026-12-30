@@ -361,23 +361,25 @@ def parse_status_report(text):
 def report_followups(report):
     """The items /herdr:retire must triage: each Follow-ups bullet, and each change the agent marked Unverified.
 
-    A bullet's continuation lines join it; "None" means nothing.
+    A bullet's continuation lines join it, and so do a follow-up's sub-bullets; a change's sub-bullets stay separate,
+    because each can carry its own Unverified mark. "None" means nothing.
     """
     if not report:
         return []
 
-    def bullets(text):
+    def bullets(text, join_sub_bullets=False):
         items = []
         for line in (text or "").splitlines():
             stripped = line.strip()
-            if stripped.startswith(("- ", "* ")):
+            sub_bullet = join_sub_bullets and items and line[:1].isspace()
+            if stripped.startswith(("- ", "* ")) and not sub_bullet:
                 items.append(stripped[2:].strip())
             elif stripped and items:
                 items[-1] += " " + stripped
         return [i for i in items if i.rstrip(".").lower() != "none"]
 
     sections = report["sections"]
-    found = [{"kind": "follow-up", "text": t} for t in bullets(sections.get(FOLLOW_UPS))]
+    found = [{"kind": "follow-up", "text": t} for t in bullets(sections.get(FOLLOW_UPS), join_sub_bullets=True)]
     found += [{"kind": "unverified", "text": t} for t in bullets(sections.get(CHANGED)) if "unverified" in t.lower()]
     return found
 

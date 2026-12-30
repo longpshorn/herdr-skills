@@ -2,7 +2,7 @@
 
 [![AgentAvow](https://agentavow.com/api/v1/public/scan/longpshorn/herdr-skills/badge)](https://agentavow.com/check/longpshorn/herdr-skills)
 
-Skills for running coding agents in [Herdr](https://herdr.dev), a terminal workspace manager for AI coding agents. The workflow is **one ticket, one worktree, one agent**: you hand a ticket to a new agent in its own git worktree, from a written brief. It plans, stops for your approval, builds test-first and opens an MR. When the MR is approved and green, `/herdr:retire` lands it, cleans up and captures the follow-ups. You stay in one orchestrating session and see every agent from it.
+Skills for running coding agents in [Herdr](https://herdr.dev), a terminal workspace manager for AI coding agents. The workflow is **one ticket, one worktree, one agent**: you hand a ticket to a new agent in its own git worktree, from a written brief. It plans, stops for your approval, builds test-first and opens an MR. When the MR is approved and green, `/herdr:retire` lands it, cleans up and files the follow-ups you pick. You stay in one orchestrating session and see every agent from it.
 
 This repository is a Claude Code plugin marketplace (`herdr-skills`) with one plugin, `herdr`, whose skills are `/herdr:setup`, `/herdr:status`, `/herdr:spawn`, `/herdr:ask`, `/herdr:peek`, `/herdr:run`, `/herdr:queue` and `/herdr:retire`. The same skills run in Codex, Gemini CLI, OpenCode and omp: see [Other coding agents](#other-coding-agents).
 
@@ -67,7 +67,7 @@ Codex and omp can also add this repository as a Claude Code-style marketplace (`
 
 1. **Spawn.** `/herdr:spawn PROJ-123` reads the ticket, creates a worktree and branch (with the project's own worktree command when it has one), writes a brief to `~/.cache/herdr/briefs/<agent>.md` (outside the worktree, so it survives the worktree's removal and a restart), opens a background workspace and starts a named agent with the brief.
 2. **Trust prompt.** A new worktree is a folder Claude Code hasn't seen, so the agent may stop at the folder-trust prompt. Answer it yourself in that workspace; the skills never answer it for you. The brief is then sent automatically.
-3. **Plan gate.** The agent reads the brief, plans, and stops, leading with the problem it understands it is solving. `/herdr:status` shows it as `blocked`; `/herdr:peek <agent>` shows the plan. Approve it, or change it, with `/herdr:ask <agent> "<your answer>"` or by typing in its pane.
+3. **Plan gate.** The agent reads the brief, plans, and stops, leading with the problem it understands it is solving, who it affects and whether it has happened. `/herdr:status` shows it as `blocked`; `/herdr:peek <agent>` shows the plan. Approve it, or change it, with `/herdr:ask <agent> "<your answer>"` or by typing in its pane.
 4. **Build.** The agent works test-first, commits, joins the repo's [review queue](#the-review-queue), opens the MR and waits for the pipeline. It never merges.
 5. **Status report.** Every time the agent stops, it rewrites its status report in `~/.cache/herdr/status/<agent>.md`: state (`in-progress`, `waiting-on-owner`, `queued`, `mr-open`, `merged`, `abandoned`), MR, pipeline, then the problem it is solving, summary, changes, open questions and follow-ups. It ends with "ready to land" when the MR is open with a passing pipeline and nothing is left on its side.
 6. **Validate and approve.** Review the MR and try the change. If the project requires an approval, it must come from someone other than the MR's author: ask a teammate.
@@ -76,7 +76,7 @@ Codex and omp can also add this repository as a Claude Code-style marketplace (`
    - closes the agent's workspace (a child's tab or pane), refusing if anything else alive is in it, and removes its worktree and branch;
    - moves the ticket to done and fast-forwards your main checkout;
    - restarts the main dev server if dependencies or config changed;
-   - turns each valid follow-up into a ticket.
+   - shows each follow-up with who it affects, whether it has happened and a recommendation, and files the ones you pick.
 
    It stops and says why on anything unsafe: a failed or missing pipeline, conflicts, unresolved threads, a missing approval, uncommitted work, open questions, or another agent or process in the workspace it would close.
 
@@ -97,7 +97,7 @@ Retire checks that the worktree's HEAD landed. When `land` rebased the MR first,
 | `/herdr:ask <agent> <message>` | Answer a plan gate or question, or send an instruction, as a file plus a one-line pointer so long messages arrive whole (checked in the agent's transcript for Claude agents); optionally wait for the reply |
 | `/herdr:run <command>` | Run a dev server, test run or watcher in a sibling pane and read its output |
 | `/herdr:queue` | See which MR is in review and which is next, and reorder them |
-| `/herdr:retire <agent>` | Land a validated MR, clean up, close the ticket, update main, capture follow-ups |
+| `/herdr:retire <agent>` | Land a validated MR, clean up, close the ticket, update main, file the follow-ups you pick |
 
 ## The review queue
 

@@ -16,7 +16,7 @@ You are implementing **<KEY>** "<ticket title>" (<tracker>) in the <repo> repo, 
 
 ## Background
 
-<What earlier tickets established that this one builds on: merged MRs, ADRs, the pattern to follow, with file paths.>
+<What earlier tickets established that this one builds on: merged MRs, ADRs, the pattern to follow, with file paths. The ticket's decision facts (defined in the Status report section).>
 
 ## Read first
 
@@ -38,7 +38,7 @@ Before you define any rule, threshold, mapping or list of values, search for an 
 
 ## Process
 
-1. <The profile's `brief.implement`, with `{key}` filled in. Whatever it says, planning is a hard stop: present the plan as plain text and end your turn to wait for the owner's approval in this pane. Never present it as a multiple-choice dialog: an answer to a dialog can be lost.>
+1. <The profile's `brief.implement`, with `{key}` filled in. Whatever it says, planning is a hard stop: present the plan as plain text and end your turn to wait for the owner's approval in this pane. Never present it as a multiple-choice dialog: an answer to a dialog can be lost.> Open the plan with the Problem, then this work's decision facts from Example to If we do nothing (defined under Follow-ups in the Status report section). If the work looks not worth doing, say so plainly before the plan itself.
 2. Commits are `<type>: <KEY> <desc>`, small and logical, ending with the attribution lines your tool's instructions give, if any (Claude Code: the Co-Authored-By line).
 3. Done means: <the repo's full check and test commands> are clean; docs are updated (<the ones in scope>); the branch is rebased on `origin/<default branch>`.
 4. <With the profile's `queue.enabled`:> **Join the review queue before you push:** `<helper> queue join --name <agent name><, plus --after <other agent> for each agent whose MR must land first>`. It prints whether it is your turn and a `next` line; follow it. When it isn't your turn, your MR opens as a draft with <the profile's `brief.mr_draft`>, or not at all if the project has no such command, and you set the report to `state: queued`.
@@ -87,7 +87,15 @@ Use this format. The header lines must stay `key: value`; write "None" in an emp
     <Each question the owner must answer, or None.>
 
     ## Follow-ups
-    - <Each loose end worth a ticket: what it is, why it matters (the risk or cost), the evidence (file, test, log), and a size (S, M or L). Or None.>
+    - **<The problem, in one line>** (<evidence: file, test or log>)
+      - **Example:** <what someone does and sees today, and what they'd see after the fix>
+      - **Affected:** <end users, internal staff, or only developers>
+      - **Production:** <affected or not, and how you know>
+      - **Happened:** <seen, with the evidence; or theoretical, and what has to go wrong first. For new functionality: who asked for it>
+      - **If we do nothing:** <the realistic cost>
+      - **Size and recommendation:** <S, M or L; do now, backlog or drop, and why>
+
+The six sub-bullets under Follow-ups are the **decision facts**: what the owner needs to decide whether something is filed and worked on. Write them in plain words, one top-level bullet per follow-up, and say "unknown" rather than guess. "None" is a good answer; don't look for follow-ups to fill the section. An urgent problem (a real data leak, a production failure) doesn't wait for this section: stop and tell the owner at once.
 
 `queued` means your work is finished and its MR waits for its turn in the review queue; `mr-open` means it is open for review.
 
