@@ -1679,6 +1679,23 @@ class ReportFollowups(unittest.TestCase):
                          ["File a ticket for the docs gap", "Check the banner on a real device"])
         self.assertEqual([i["text"] for i in items if i["kind"] == "unverified"], ["Offline reads on a phone (Unverified)"])
 
+    def test_a_follow_up_with_sub_bullets_and_wrapped_lines_is_one_item(self):
+        report = ht.parse_status_report(REPORT.replace("- File a ticket for the docs gap",
+            "- **The export drops the last row** (`export.py`)\n"
+            "  - **Example:** a five-row export\n    has four rows\n"
+            "\n"
+            "  * **Production:** affected\n"
+            "- Check the banner"))
+        self.assertEqual([i["text"] for i in ht.report_followups(report)],
+                         ["**The export drops the last row** (`export.py`) - **Example:** a five-row export has four rows "
+                          "* **Production:** affected", "Check the banner"])
+
+    def test_an_unverified_sub_bullet_under_a_change_is_its_own_item(self):
+        report = ht.parse_status_report(REPORT.replace("- The widget (Verified)",
+            "- The widget\n  - Tests (Verified)\n  - Offline reads (Unverified)"))
+        self.assertEqual([i["text"] for i in ht.report_followups(report) if i["kind"] == "unverified"],
+                         ["Offline reads (Unverified)"])
+
     def test_none_and_missing_sections_give_nothing(self):
         report = ht.parse_status_report(REPORT.replace("- File a ticket for the docs gap", "None."))
         self.assertEqual(ht.report_followups(report), [])
